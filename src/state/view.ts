@@ -10,7 +10,16 @@ import { create } from 'zustand';
 /** What each leg's on-map label shows. */
 export type LegLabelMode = 'off' | 'speed' | 'eta' | 'all';
 
+/** The tabs of the results panel. */
+export type ResultsTab = 'summary' | 'steps' | 'json' | 'log';
+
+/** OpenFreeMap styles the map can use. */
+export const BASEMAPS = ['positron', 'liberty', 'fiord', 'dark'] as const;
+export type Basemap = (typeof BASEMAPS)[number];
+
 export interface ViewState {
+  /** Kept here so the routing loader can open the log. Not persisted. */
+  resultsTab: ResultsTab;
   legLabels: LegLabelMode;
   /** Draw the route from the first stop to the last when a new result arrives. */
   animate: boolean;
@@ -18,20 +27,26 @@ export interface ViewState {
   autoRoute: boolean;
   /** Ganjil-genap corridors on the map. */
   showGage: boolean;
+  basemap: Basemap;
   /** Bumped to replay the route animation. */
   replay: number;
+  /** Bumped to bring every stop into view, e.g. after an import. */
+  fit: number;
+  setResultsTab(tab: ResultsTab): void;
   setLegLabels(mode: LegLabelMode): void;
   setAnimate(animate: boolean): void;
   setAutoRoute(autoRoute: boolean): void;
   setShowGage(showGage: boolean): void;
+  setBasemap(basemap: Basemap): void;
   replayAnimation(): void;
+  requestFit(): void;
 }
 
 const STORAGE_KEY = 'valhalla-route-id:view';
 
-type Stored = Pick<ViewState, 'legLabels' | 'animate' | 'autoRoute' | 'showGage'>;
+type Stored = Pick<ViewState, 'legLabels' | 'animate' | 'autoRoute' | 'showGage' | 'basemap'>;
 
-const DEFAULTS: Stored = { legLabels: 'all', animate: true, autoRoute: true, showGage: true };
+const DEFAULTS: Stored = { legLabels: 'all', animate: true, autoRoute: true, showGage: true, basemap: 'positron' };
 
 function load(): Stored {
   try {
@@ -43,6 +58,7 @@ function load(): Stored {
       animate: typeof parsed.animate === 'boolean' ? parsed.animate : DEFAULTS.animate,
       autoRoute: typeof parsed.autoRoute === 'boolean' ? parsed.autoRoute : DEFAULTS.autoRoute,
       showGage: typeof parsed.showGage === 'boolean' ? parsed.showGage : DEFAULTS.showGage,
+      basemap: BASEMAPS.includes(parsed.basemap as Basemap) ? (parsed.basemap as Basemap) : DEFAULTS.basemap,
     };
   } catch {
     return DEFAULTS;
@@ -51,8 +67,8 @@ function load(): Stored {
 
 function save(state: ViewState): void {
   try {
-    const { legLabels, animate, autoRoute, showGage } = state;
-    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify({ legLabels, animate, autoRoute, showGage }));
+    const { legLabels, animate, autoRoute, showGage, basemap } = state;
+    globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify({ legLabels, animate, autoRoute, showGage, basemap }));
   } catch {
     // Storage can be unavailable (private windows, blocked site data); preferences then last one visit.
   }
@@ -60,10 +76,15 @@ function save(state: ViewState): void {
 
 export const useView = create<ViewState>((set, get) => ({
   ...load(),
+  resultsTab: 'summary',
   replay: 0,
+  fit: 0,
+  setResultsTab(resultsTab) { set({ resultsTab }); },
   setLegLabels(legLabels) { set({ legLabels }); save(get()); },
   setAnimate(animate) { set({ animate }); save(get()); },
   setAutoRoute(autoRoute) { set({ autoRoute }); save(get()); },
   setShowGage(showGage) { set({ showGage }); save(get()); },
+  setBasemap(basemap) { set({ basemap }); save(get()); },
   replayAnimation() { set({ replay: get().replay + 1 }); },
+  requestFit() { set({ fit: get().fit + 1 }); },
 }));

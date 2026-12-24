@@ -29,6 +29,17 @@ describe('naive clock values', () => {
 describe('waypointTimes', () => {
   const legs = legFigures(result);
 
+  it('adds the minutes of a stop to every clock after it, and none at A or B', () => {
+    const times = waypointTimes(legs, { timeMode: 'depart', departure: '2026-09-29T07:00', startedAt: new Date(0) }, [99, 10, 99]);
+    expect(times.map(time => [time.clock, time.leaveClock])).toEqual([['07:00', '07:00'], ['07:15', '07:25'], ['07:55', '07:55']]);
+  });
+
+  it('leaves earlier for the same arrival when there are stops', () => {
+    const times = waypointTimes(legs, { timeMode: 'arrive', departure: '2026-09-29T08:00', startedAt: new Date(0) }, [0, 10, 0]);
+    expect(times.map(time => time.clock)).toEqual(['07:05', '07:20', '08:00']);
+  });
+
+
   it('starts a departure at the control value and adds each leg', () => {
     const times = waypointTimes(legs, { timeMode: 'depart', departure: '2026-09-29T07:00', startedAt: new Date() });
     expect(times.map(time => time.clock)).toEqual(['07:00', '07:15', '07:45']);

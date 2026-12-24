@@ -44,25 +44,22 @@ export interface ProcessLogState {
   entries: LogEntry[];
   session: SessionState;
   run: RunProgress | null;
-  /** Whether the log panel is open; kept here so the loader can open it. */
-  open: boolean;
   push(level: LogLevel, text: string): void;
   beginRun(): void;
   progress(event: SdkProgress): void;
   endRun(): void;
   setSession(session: SessionState): void;
   clear(): void;
-  setOpen(open: boolean): void;
 }
 
 /** Enough for a cold multi-stop route; older lines scroll off. */
 export const MAX_ENTRIES = 600;
 
 const PHASE_TEXT: Record<SdkProgress['phase'], string> = {
-  'loading-runtime': 'Memuat & mengompilasi runtime Valhalla WASM',
-  'initializing-graph': 'Membaca header/indeks arsip graf',
+  'loading-runtime': 'Memuat dan mengompilasi runtime Valhalla WASM',
+  'initializing-graph': 'Membaca header dan indeks arsip graf',
   'fetching-tile': 'Mengunduh tile graf',
-  routing: 'Native vb_route: mencari jalur di graf',
+  routing: 'Menghitung di graf jalan (native)',
 };
 
 let nextId = 1;
@@ -71,8 +68,6 @@ export const useProcessLog = create<ProcessLogState>((set, get) => ({
   entries: [],
   run: null,
   session: { ready: false, decodedCacheBytes: 0, heapHighWaterBytes: 0 },
-  // In front on a desktop; on a phone the map needs the room, so the log starts behind a button.
-  open: typeof matchMedia === 'function' ? matchMedia('(min-width: 1024px)').matches : true,
 
   push(level, text) {
     const run = get().run;
@@ -110,9 +105,6 @@ export const useProcessLog = create<ProcessLogState>((set, get) => ({
   },
   clear() {
     set({ entries: [] });
-  },
-  setOpen(open) {
-    set({ open });
   },
 }));
 

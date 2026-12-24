@@ -1,4 +1,4 @@
-import { Router, RoutingError, type Diagnostics, type ProgressEvent as SdkProgress, type RouteRequest, type RouteResult, type StartupResult, type WasmMemoryOptions } from 'valhalla-browser';
+import { Router, RoutingError, type Diagnostics, type IsochroneRequest, type MatrixRequest, type ProgressEvent as SdkProgress, type RouteRequest, type RouteResult, type StartupResult, type WasmMemoryOptions } from 'valhalla-browser';
 // The SDK ships a matching module worker and WASM binary next to its own entry point. Asking Vite
 // for their URLs makes the application build emit both files, so the deployed SPA loads a worker
 // from its own origin instead of resolving `new URL(..., import.meta.url)` inside a dependency.
@@ -118,6 +118,12 @@ export interface RouteClientOptions {
 /** A route client: one lazily created SDK session plus the lifecycle the UI needs. */
 export interface RouteClient {
   route(request: RouteRequest, signal?: AbortSignal): Promise<RouteResult>;
+  /** Times and distances between every source and target. */
+  matrix(request: MatrixRequest): Promise<RouteResult>;
+  /** The area that can be reached from one stop. */
+  isochrone(request: IsochroneRequest): Promise<RouteResult>;
+  /** The fastest order of the stops between the first and the last. */
+  optimizedRoute(request: RouteRequest): Promise<RouteResult>;
   cancel(): void;
   dispose(): Promise<void>;
   /** Cumulative loader/native counters for the live worker; queues behind an active route. */
@@ -162,30 +168,45 @@ export function createRouteClient(manifestUrl: string, { onProgress }: RouteClie
   };
   if (typeof window !== 'undefined') window.valhallaDiagnostics = diagnostics;
 
+  /** Run one operation under the host deadline, with the controller `cancel()` aborts. */
+  const operate = async (call: (current: Router, signal: AbortSignal) => Promise<RouteResult>, signal?: AbortSignal): Promise<RouteResult> => {
+    const controller = new AbortController();
+    active = controller;
+    let expired = false;
+    const abort = () => controller.abort(new RoutingError('CANCELLED', 'Route cancelled.'));
+    signal?.addEventListener('abort', abort, { once: true });
+    const timer = setTimeout(() => {
+      expired = true;
+      controller.abort(new RoutingError('TIMEOUT', 'Routing operation deadline expired.'));
+    }, ROUTE_TIMEOUT_MS);
+    try {
+      return await call(router(), controller.signal);
+    } catch (error) {
+      // The SDK reports an aborted operation as CANCELLED whichever way it was aborted, so the
+      // host deadline is the only place that can tell a timeout from a user's Cancel.
+      if (expired) throw new RoutingError('TIMEOUT', `Perhitungan dihentikan setelah ${Math.round(ROUTE_TIMEOUT_MS / 60000)} menit tanpa hasil.`);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', abort);
+      if (active === controller) active = undefined;
+    }
+  };
+  // Only the SDK's `route()` listens to its signal while the engine is still starting; the other
+  // operations attach it afterwards. Starting under our own listener makes Batal work for them too.
+  const started = async (current: Router, signal: AbortSignal): Promise<Router> => {
+    const abort = () => current.cancel();
+    signal.addEventListener('abort', abort, { once: true });
+    try { await current.initialize(); }
+    finally { signal.removeEventListener('abort', abort); }
+    return current;
+  };
+
   return {
-    async route(request, signal) {
-      const controller = new AbortController();
-      active = controller;
-      let expired = false;
-      const abort = () => controller.abort(new RoutingError('CANCELLED', 'Route cancelled.'));
-      signal?.addEventListener('abort', abort, { once: true });
-      const timer = setTimeout(() => {
-        expired = true;
-        controller.abort(new RoutingError('TIMEOUT', 'Routing operation deadline expired.'));
-      }, ROUTE_TIMEOUT_MS);
-      try {
-        return await router().route(request, { signal: controller.signal });
-      } catch (error) {
-        // The SDK reports an aborted operation as CANCELLED whichever way it was aborted, so the
-        // host deadline is the only place that can tell a timeout from a user's Cancel.
-        if (expired) throw new RoutingError('TIMEOUT', `Rute dihentikan setelah ${Math.round(ROUTE_TIMEOUT_MS / 60000)} menit tanpa hasil.`);
-        throw error;
-      } finally {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', abort);
-        if (active === controller) active = undefined;
-      }
-    },
+    route: (request, signal) => operate((current, abort) => current.route(request, { signal: abort }), signal),
+    matrix: request => operate(async (current, abort) => (await started(current, abort)).matrix(request, { signal: abort })),
+    isochrone: request => operate(async (current, abort) => (await started(current, abort)).isochrone(request, { signal: abort })),
+    optimizedRoute: request => operate(async (current, abort) => (await started(current, abort)).optimizedRoute(request, { signal: abort })),
     cancel() {
       active?.abort(new RoutingError('CANCELLED', 'Route cancelled.'));
     },

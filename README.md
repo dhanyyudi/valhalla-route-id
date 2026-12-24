@@ -8,7 +8,7 @@ turn-by-turn manoeuvres.
 
 Nothing routes on a server. The app is a static bundle. The only *routing* traffic leaving the
 browser is the graph data it reads; the map also fetches its basemap style, vector tiles and glyphs
-from CARTO, which is third-party traffic on every page load (see [Attribution](#attribution)).
+from OpenFreeMap, which is third-party traffic on every page load (see [Attribution](#attribution)).
 
 **Live:** <https://valhalla-route-id.gislabs.workers.dev>
 
@@ -16,6 +16,17 @@ from CARTO, which is third-party traffic on every page load (see [Attribution](#
 
 - Place two or more waypoints by clicking the map, or by pasting `lat, lon` pairs or a Google Maps
   link into the paste box.
+- Import waypoints from a CSV, XLSX, GeoJSON, KML, KMZ or GPX file, or paste rows from a spreadsheet.
+  The browser reads the file; the app does not upload it. A preview shows the points before you
+  accept them. The importer uses points only and ignores lines and areas. Shapefile is not supported.
+- Give each waypoint a name and a stop time (0 to 480 minutes), or mark it as a point that the route
+  only passes. The arrival clocks include the stop times. Move a waypoint up or down in the list, or
+  let Valhalla find the fastest order when there are four or more.
+- Select a mode. **Rute** calculates a route. **Matriks** calculates the time and distance between
+  all pairs of waypoints, with a CSV export. **Jangkauan** calculates the area that you can reach
+  from one waypoint in 5, 10, 15 or 30 minutes, with a GeoJSON export. Matriks and Jangkauan do not
+  use the departure time or the ganjil-genap constraint. A car accepts a maximum of 20 waypoints; the
+  other vehicles accept 25.
 - Route for `auto`, `motorcycle`, `motor_scooter`, `truck`, `bicycle` or `pedestrian`.
 - Route now, depart at, or arrive by a time in the dataset's local time, with quick hour presets.
 - Tune the costing options that profile exposes — top speed, highways, tolls, ferries, trails, and
@@ -24,23 +35,28 @@ from CARTO, which is third-party traffic on every page load (see [Attribution](#
   during a running route waits for that route rather than cancelling it and its tile cache).
   Right-click a marker to remove it.
 - Watch the routing loader step through the WASM runtime, the graph index and the route search,
-  with the graph tiles read so far, and cancel a long route. The **process log** beside the map lists
-  every phase and tile the worker reports plus the loader, cache and heap counters each route
-  returns, and can be copied.
+  with the graph tiles read so far, and cancel a long route. The **Log WASM** tab lists every phase
+  and tile the worker reports plus the loader, cache and heap counters each route returns, and can be
+  copied.
 - Read the result on the map: one colour per leg, a start/arrival clock on every waypoint, and an
   optional per-leg label (speed, ETA or both). The route is traced from the first stop to the last,
   timed by native's own maneuver times, with a simulated clock; replay it or turn it off.
-- Read the distance, duration, simulated departure/arrival time, dataset release, bytes fetched and
-  decoded geometry from the status bar, and a per-leg table (distance, time, mean speed, arrival).
+- Read the distance, duration and arrival time in the **Ringkasan** tab, with a per-leg table
+  (distance, time, mean speed, arrival) and an engine report (dataset release, simulated time, bytes
+  fetched, decoded geometry). The **Belokan** tab lists the manoeuvres.
 - Share a scenario: the address bar always carries it (`?wp=lat,lng;lat,lng&profile=…&time=…&at=…
-  &plate=…&opt=…`), a link with two or more stops routes on open, and the panel copies the link, the
-  exact Valhalla request JSON or the route as GeoJSON.
+  &plate=…&opt=…&stop=index:minutes&via=index#nama=…`), a link with two or more stops routes on open,
+  and the panel copies the link, the exact Valhalla request JSON or the route as GeoJSON, which it can
+  also download. Waypoint names are in the fragment, which the browser does not send to the server.
+  The link does not contain the mode.
+- Read the exact request and the native answer in the **JSON** tab.
+- Select one of four OpenFreeMap basemaps: Positron, Liberty, Fiord or Dark.
 - Apply the Jakarta **ganjil-genap** (odd-even) constraint: pick `Ganjil`, `Genap` or `Nonaktif`, and
   when the rule bites, the request carries `exclude_polygons` so Valhalla routes around the
   restricted corridors — and the panel says afterwards which corridors the route still crosses.
   On the map each corridor is a tinted, hatched buffer with a dashed edge, a glowing centre-line and
   its street name, and a dot at low zoom: red while the last route was asked to avoid it, yellow
-  otherwise. Hover a corridor for its rule; the legend beside the map can hide the layer or zoom to it.
+  otherwise. Hover a corridor for its rule; the legend on the map can hide the layer or zoom to it.
 
 ## Ganjil-genap constraint
 
@@ -231,7 +247,7 @@ equality rule and the per-case outcome, is in
 - **`pedestrian` is still unmeasured; `bicycle` no longer times out.** The corpus timeout recorded
   for an 11 km bicycle route was taken with a 96 MiB cache. Re-measured on the deployed build, a
   24.5 km bicycle route takes 16.2 s and the 165 km `jakarta-bandung-bicycle` case 65.5 s — both
-  inside the 300 s deadline. The UI still marks `bicycle` and `pedestrian` 🐌; that marker now
+  inside the 300 s deadline. The UI still marks `bicycle` and `pedestrian` "lambat"; that marker now
   overstates `bicycle`'s cost, and `pedestrian` has not been re-measured since the budget changed.
 - **A 384 MiB tile budget and a 1024 MiB heap ceiling are required.** The browser build asks the SDK
   for 384 MiB of decoded-tile cache inside a WASM heap whose maximum is 1024 MiB rather than the
@@ -262,7 +278,8 @@ equality rule and the per-case outcome, is in
 - [valhalla-wasm](https://github.com/tobilg/valhalla-wasm) — MIT. This project vendors a pinned fork
   of it under `packages/`, with the upstream license kept at
   [`third_party/valhalla-wasm/LICENSE`](third_party/valhalla-wasm/LICENSE).
-- Basemap tiles © [CARTO](https://carto.com/attributions), using OpenStreetMap data.
+- Basemap by [OpenFreeMap](https://openfreemap.org), © [OpenMapTiles](https://www.openmaptiles.org/),
+  using OpenStreetMap data.
 - Ganjil-genap corridor geometry: `data/jakarta-ganjil-genap.geojson`, version 2.0.0 (built
   2026-05-09), converted from the public community Google My Maps
   ["Ganjil Genap (GaGe) Jakarta 2026"](https://www.google.com/maps/d/kml?mid=1MJ723E9f9hrwzbuWcK1mVDzlRVw4uyTz&forcekml=1)
@@ -278,9 +295,11 @@ equality rule and the per-case outcome, is in
 .github/workflows/ci.yml   verify on every push and PR; deploy + acceptance on main
 e2e/                       Playwright acceptance route and the decoded-tile cache measurement,
                            both against a live deployment
-src/                       the SPA: map, route panel, status bar, scenario state, ganjil-genap rules
+src/                       the SPA: map, route panel, results panel, scenario state, ganjil-genap rules
 src/core/leg-timeline.ts   per-leg figures and per-waypoint clock times
 src/core/share-url.ts      the scenario as query parameters, both ways
+src/core/point-files.ts    the file importer; it loads `fflate` only for XLSX and KMZ files
+src/core/analysis.ts       matrix and isochrone requests, results and exports
 src/state/process-log.ts   the process log and the loader's per-run counters
 src/state/view.ts          display-only preferences (leg labels, animation, auto-route, corridors)
 src/data/gage-polygons.json  generated corridor rings (pnpm build:gage), committed

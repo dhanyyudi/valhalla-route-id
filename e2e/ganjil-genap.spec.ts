@@ -14,7 +14,7 @@ import path from 'node:path';
  * 2. **control, Nonaktif** — the same pair with the constraint off. The request must carry no
  *    `exclude_polygons` at all, and the two runs' distance/duration/cost/geometry are compared and
  *    reported whichever way they land. Each run's *own* result is awaited before it is read (see
- *    `route()`): the status bar keeps the previous result while a route runs, so a helper that only
+ *    `route()`): the results panel keeps the previous result while a route runs, so a helper that only
  *    looks for a non-empty distance compares a run against itself.
  *
  * Point it somewhere else with `E2E_BASE_URL` (for example a local `pnpm preview`).
@@ -82,7 +82,7 @@ async function route(page: import('@playwright/test').Page, label: string, expec
     const routing = await page.getByTestId('progress').isVisible().catch(() => false);
     const busy = await page.getByTestId('run').isDisabled().catch(() => true);
     const distance = ((await page.getByTestId('status-distance').textContent()) ?? '').trim();
-    if (startedThisRun && !routing && !busy && distance !== '—' && distance !== '') {
+    if (startedThisRun && !routing && !busy && distance !== '-' && distance !== '') {
       console.log(`E2E_ROUTE ${label} ${Math.round((Date.now() - started) / 1000)}s ${distance}`);
       return;
     }
@@ -160,10 +160,10 @@ async function restrictedThenControl(
   await expect(page.getByTestId('remove-waypoint-1')).toBeVisible();
 
   // Weekday 07:00 WIB, plate parity that differs from the date's parity.
-  await page.getByTestId('time-depart').click();
+  await page.getByTestId('time-select').selectOption('depart');
   await page.getByTestId('departure-input').fill(DEPARTURE);
-  await page.getByTestId(`parity-${RESTRICTED_PARITY}`).click();
-  await expect(page.getByTestId(`parity-${RESTRICTED_PARITY}`)).toHaveAttribute('aria-pressed', 'true');
+  await page.getByTestId('parity-select').selectOption(RESTRICTED_PARITY);
+  await expect(page.getByTestId('parity-select')).toHaveValue(RESTRICTED_PARITY);
   await expect(page.getByTestId('gage-status')).toContainText('Kena ganjil-genap');
   // The estimate is live before the route runs: the panel already says what the request will carry.
   // The ring count must be non-zero — `toContainText('exclude_polygons')` alone also passes for the
@@ -203,7 +203,7 @@ async function restrictedThenControl(
   console.log(`E2E_RESULT ${JSON.stringify(restricted)}`);
 
   // ── The control run: same scenario, constraint off. ────────────────────────────────────────────
-  await page.getByTestId('parity-off').click();
+  await page.getByTestId('parity-select').selectOption('off');
   await expect(page.getByTestId('gage-status')).toContainText('Tidak berlaku');
   await expect(page.getByTestId('gage-request')).toContainText('tidak membawa exclude_polygons');
   await route(page, `${label}-nonaktif`, false);

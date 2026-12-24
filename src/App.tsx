@@ -1,62 +1,45 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { LngLatBounds, type Map as MapLibreMap } from 'maplibre-gl';
-import { decodeScenario, encodeScenario } from './core/share-url';
+import { MIN_POINTS } from './core/analysis';
+import type { WaypointTime } from './core/leg-timeline';
+import { decodeScenario, encodeNames, encodeScenario } from './core/share-url';
 import { MapView } from './map/MapView';
 import { corridorBounds, drawGageLayer, setGageVisible } from './map/gage-layer';
+import { clearIsochrone, drawIsochrone, setIsochroneStale } from './map/isochrone-layer';
 import {
   animateRoute, clearLegLabels, clearRoutes, clearWaypoints, drawLegLabels, drawRoute, drawWaypoints,
   routeCoordinates, setRouteStale, setWaypointsBusy, type AnimationFrame,
 } from './map/route-layer';
-import { useProcessLog } from './state/process-log';
-import { MAX_WAYPOINTS, isResultStale, resultMatchesStops, useScenario } from './state/scenario';
+import { isOutdated, resultMatchesStops, stopLimitText, useScenario } from './state/scenario';
 import { useView } from './state/view';
-import { GageLegend, MapSidebar, ViewControls } from './ui/MapSidebar';
-import { ProcessLog } from './ui/ProcessLog';
+import { BASEMAP_NAMES, BasemapPicker } from './ui/BasemapPicker';
+import { Header } from './ui/Header';
+import { GageLegend, LegLabelControl, ZoomControl } from './ui/MapControls';
+import { ResultsPanel } from './ui/ResultsPanel';
 import { RouteHud } from './ui/RouteHud';
 import { RoutePanel } from './ui/RoutePanel';
-import { RoutingLoader } from './ui/RoutingLoader';
-import { StatusBar } from './ui/StatusBar';
 import { Toast, useToast } from './ui/Toast';
-import { WasmExplainer } from './ui/WasmExplainer';
+import { WasmExplainer, useExplainer } from './ui/WasmExplainer';
 import { useTimeline } from './ui/useTimeline';
 import './styles.css';
 
 /** Read a shared scenario from the address bar once, before the first render reads the store. */
-const shared = typeof location === 'undefined' ? {} : decodeScenario(location.search);
+const shared = typeof location === 'undefined' ? {} : decodeScenario(location.search, location.hash);
 if (Object.keys(shared).length > 0) useScenario.getState().hydrate(shared);
 /** Module-level, so StrictMode's second effect pass in development does not queue a second run. */
 let sharedRunRequested = false;
 
-/** Whether a media query matches, kept live. */
-function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => typeof matchMedia === 'function' && matchMedia(query).matches);
-  useEffect(() => {
-    if (typeof matchMedia !== 'function') return;
-    const list = matchMedia(query);
-    const update = () => setMatches(list.matches);
-    update();
-    list.addEventListener('change', update);
-    return () => list.removeEventListener('change', update);
-  }, [query]);
-  return matches;
-}
-
 /**
- * Padding that keeps a fitted route clear of the panel on the left and the sidebar on the right.
- * Measured from the columns actually on screen and capped at 30% of the width each: fixed 400 px
- * sides were wider than a portrait tablet's map, and MapLibre then refused to fit at all.
+ * Padding that keeps a fitted route clear of the cards floating on the map. Each side is capped at a
+ * quarter of the map: MapLibre refuses to fit when the padding leaves no room.
  */
 function fitPadding(map: MapLibreMap) {
-  const box = map.getContainer().getBoundingClientRect();
-  const cap = (value: number) => Math.max(20, Math.min(value, box.width * 0.3));
-  const panel = document.querySelector('[data-testid="route-panel"]')?.getBoundingClientRect();
-  const sidebar = document.querySelector('[data-testid="map-sidebar"]')?.getBoundingClientRect();
-  const footer = document.querySelector('[data-testid="status-bar"]')?.getBoundingClientRect();
+  const { width, height } = map.getContainer().getBoundingClientRect();
   return {
-    top: 60,
-    bottom: cap(footer ? box.bottom - footer.top + 20 : 120),
-    left: cap(panel && panel.width < box.width * 0.6 ? panel.right - box.left + 20 : 30),
-    right: cap(sidebar ? box.right - sidebar.left + 20 : 30),
+    top: Math.min(90, height / 4),
+    bottom: Math.min(195, height / 4),
+    left: Math.min(70, width / 4),
+    right: Math.min(120, width / 4),
   };
 }
 
@@ -64,29 +47,49 @@ export default function App() {
   const [map, setMap] = useState<MapLibreMap | null>(null);
   const [geometryPoints, setGeometryPoints] = useState<number | null>(null);
   const [frame, setFrame] = useState<AnimationFrame | null>(null);
-  const [viewSheet, setViewSheet] = useState(false);
   const waypoints = useScenario(state => state.waypoints);
-  const result = useScenario(state => state.result);
+  const mode = useScenario(state => state.mode);
+  // The map shows one calculation at a time: the route leaves it in the other two modes and returns
+  // with its own.
+  const result = useScenario(state => (state.mode === 'route' ? state.result : null));
+  const area = useScenario(state => (state.mode === 'isochrone' ? state.isochrone : null));
   const gage = useScenario(state => state.gage);
   const status = useScenario(state => state.status);
+  const basemap = useView(state => state.basemap);
+  const fit = useView(state => state.fit);
   const legLabels = useView(state => state.legLabels);
   const animate = useView(state => state.animate);
   const replay = useView(state => state.replay);
   const showGage = useView(state => state.showGage);
-  const logOpen = useProcessLog(state => state.open);
   const timeline = useTimeline();
-  const stale = useScenario(isResultStale);
-  const stopsMatch = useScenario(resultMatchesStops);
+  const stale = useScenario(isOutdated);
+  const stopsMatch = useScenario(state => state.mode === 'route' && resultMatchesStops(state));
   const fittedShared = useRef(false);
-  // jsdom has no matchMedia; the desktop layout is the one the shell test renders.
-  // The two side columns need ~46rem between them; below 1024 px (tablets in portrait) they left a
-  // sliver of map, so the sidebar becomes the phone's sheets there too.
-  const wide = useMediaQuery('(min-width: 1024px)') || typeof matchMedia !== 'function';
+  /** The result and replay whose animation already finished, so a new basemap does not repeat it. */
+  const traced = useRef<{ result: unknown; replay: number } | null>(null);
 
   const addWaypoint = useCallback((point: { lng: number; lat: number }) => {
-    if (!useScenario.getState().addWaypoint(point)) {
-      useToast.getState().show(`Maksimal ${MAX_WAYPOINTS} titik per rute — hapus satu titik dulu.`, 'error');
-    }
+    const state = useScenario.getState();
+    if (!state.addWaypoint(point)) useToast.getState().show(stopLimitText(state.profile), 'error');
+  }, []);
+
+  const keepBasemap = useCallback((kept: typeof basemap) => {
+    const wanted = useView.getState().basemap;
+    useView.getState().setBasemap(kept);
+    useToast.getState().show(`Basemap ${BASEMAP_NAMES[wanted]} gagal diunduh. Periksa koneksi internet, lalu coba lagi.`, 'error');
+  }, []);
+
+  // ⌘/Ctrl + Enter calculates from anywhere, as the button's own hint says.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' || !(event.metaKey || event.ctrlKey) || event.repeat || useExplainer.getState().open) return;
+      const { waypoints: stops, status: now, mode: what, run } = useScenario.getState();
+      if (stops.length < MIN_POINTS[what] || now === 'routing') return;
+      event.preventDefault();
+      void run();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
 
   // The address bar always carries the scenario, so a reload or a copied link reopens it.
@@ -95,7 +98,7 @@ export default function App() {
       && state.departure === previous.departure && state.plateParity === previous.plateParity && state.options === previous.options) return;
     const options = Object.fromEntries(Object.entries(state.options).filter(([, value]) => typeof value !== 'string')) as Record<string, number | boolean>;
     const query = encodeScenario({ ...state, options });
-    history.replaceState(history.state, '', `${location.pathname}${query ? `?${query}` : ''}${location.hash}`);
+    history.replaceState(history.state, '', `${location.pathname}${query ? `?${query}` : ''}${encodeNames(state.waypoints)}`);
   }), []);
 
   // A shared link with a route in it is calculated straight away; routing does not need the map.
@@ -114,13 +117,13 @@ export default function App() {
     map.fitBounds(bounds, { padding: fitPadding(map), maxZoom: 14, duration: 0 });
   }, [map]);
 
-  // Waypoint markers track the list; their clocks and colours come from the route on screen, and
-  // only while that route still has one leg per gap between the stops being shown.
+  // Waypoint markers track the list; their clocks come from the route on screen, and only while that route still has one leg per gap between the stops being shown.
   useEffect(() => {
     if (!map) return;
+    const times: Array<WaypointTime | undefined> = [];
+    if (stopsMatch && timeline) timeline.times.forEach((time, index) => { times[timeline.stops[index]] = time; });
     drawWaypoints(map, waypoints, {
-      times: stopsMatch ? timeline?.times : undefined,
-      colored: stopsMatch,
+      times,
       // The store re-routes after the move when auto-route is on.
       onMove: (index, point) => useScenario.getState().moveWaypoint(index, point),
       onRemove: index => useScenario.getState().removeWaypoint(index),
@@ -132,15 +135,28 @@ export default function App() {
 
   useEffect(() => () => { if (map) clearWaypoints(map); }, [map]);
 
+  // The area that can be reached, framed when it is new.
   useEffect(() => {
-    if (map) setRouteStale(map, stale);
-  }, [map, stale, result]);
+    if (!map || !area) return;
+    const box = drawIsochrone(map, area.result.native);
+    const view = map.getBounds();
+    if (box && !(view.contains([box[0], box[1]]) && view.contains([box[2], box[3]]))) {
+      map.fitBounds([[box[0], box[1]], [box[2], box[3]]], { padding: fitPadding(map), maxZoom: 15, duration: 700 });
+    }
+    return () => clearIsochrone(map);
+  }, [map, area]);
+
+  useEffect(() => {
+    if (!map) return;
+    setRouteStale(map, stale);
+    setIsochroneStale(map, stale);
+  }, [map, stale, result, area]);
 
   useEffect(() => {
     if (map) setWaypointsBusy(map, status === 'routing');
   }, [map, status]);
 
-  // Corridors are drawn under the route and recoloured by the constraint: terracotta once a route
+  // Corridors are drawn under the route and recoloured by the constraint: red once a route
   // was requested with them excluded, yellow while the constraint is off or simply not in force.
   useEffect(() => {
     if (!map) return;
@@ -183,7 +199,8 @@ export default function App() {
 
   // Trace the new route from the first stop to the last; a replay runs it again.
   useEffect(() => {
-    if (!map || !result || !animate) {
+    if (!animate) traced.current = null;
+    if (!map || !result || !animate || (traced.current?.result === result && traced.current.replay === replay)) {
       setFrame(null);
       return;
     }
@@ -191,6 +208,7 @@ export default function App() {
     const stop = animateRoute(map, result, next => {
       // The HUD needs ~10 updates a second, not 60; the map itself is redrawn every frame.
       const now = performance.now();
+      if (next.done) traced.current = { result, replay };
       if (next.done || now - last > 90) {
         last = now;
         setFrame(next);
@@ -206,7 +224,7 @@ export default function App() {
       clearLegLabels(map);
       return;
     }
-    drawLegLabels(map, result, timeline.legs, timeline.times, legLabels);
+    drawLegLabels(map, result, timeline, legLabels);
   }, [map, result, timeline, legLabels, stopsMatch]);
 
   const zoomToGage = useCallback(() => {
@@ -216,41 +234,51 @@ export default function App() {
     if (!useView.getState().showGage) useView.getState().setShowGage(true);
   }, [map]);
 
+  /** Frame the route on screen, or the stops while there is no route for them. */
+  const fitAll = useCallback(() => {
+    if (!map) return;
+    const state = useScenario.getState();
+    const stops = state.waypoints.map((point): [number, number] => [point.lng, point.lat]);
+    const points = state.mode === 'route' && state.result && resultMatchesStops(state) ? [...stops, ...routeCoordinates(state.result)] : stops;
+    if (points.length === 0) return;
+    const bounds = new LngLatBounds();
+    for (const point of points) bounds.extend(point);
+    map.fitBounds(bounds, { padding: fitPadding(map), maxZoom: 15, duration: 600 });
+  }, [map]);
+
+  // An import can put the stops anywhere, so the map goes to them.
+  const fitted = useRef(fit);
+  useEffect(() => {
+    if (!map || fitted.current === fit) return;
+    fitted.current = fit;
+    fitAll();
+  }, [map, fit, fitAll]);
+
   return (
-    <main className="relative h-full w-full overflow-hidden">
-      <MapView onMapClick={addWaypoint} onReady={setMap} />
-      <RoutePanel />
-      {wide ? (
-        <MapSidebar onZoomToGage={zoomToGage} />
-      ) : logOpen ? (
-        // Phones: no sidebar, so the log and the view controls are sheets behind their own buttons.
-        <ProcessLog className="absolute inset-x-2 bottom-16 z-40 h-[42dvh] md:bottom-24" />
-      ) : viewSheet ? (
-        <div className="absolute inset-x-2 bottom-16 z-40 flex flex-col gap-2 md:bottom-24">
-          <ViewControls />
-          <GageLegend onZoomToGage={zoomToGage} />
-          <button type="button" className="nb-button self-end px-2 py-1 text-xs" onClick={() => setViewSheet(false)}>Tutup</button>
-        </div>
-      ) : (
-        <div className="absolute bottom-16 right-2 z-30 flex gap-2 md:bottom-24 md:right-4">
-          <button type="button" data-testid="open-view-mobile" className="nb-button px-2 py-1 text-xs" onClick={() => setViewSheet(true)}>
-            Tampilan
-          </button>
-          <button
-            type="button"
-            data-testid="open-log-mobile"
-            className="nb-button px-2 py-1 text-xs"
-            onClick={() => useProcessLog.getState().setOpen(true)}
-          >
-            Log WASM
-          </button>
-        </div>
-      )}
-      <RoutingLoader />
-      {status !== 'routing' ? <RouteHud frame={frame} /> : null}
+    <div className="flex min-h-dvh flex-col bg-bg desk:h-dvh desk:overflow-hidden">
+      <Header />
+      {/* Three columns from 1200px. Below that: map, then the controls as a sheet over it, then the results. */}
+      <main className="flex flex-1 flex-col desk:min-h-0 desk:flex-row">
+        <RoutePanel />
+        <section aria-label="Peta" className="relative isolate h-[380px] shrink-0 bg-map-land max-desk:order-first desk:h-auto desk:min-w-0 desk:flex-1">
+          <MapView basemap={basemap} onMapClick={addWaypoint} onReady={setMap} onBasemapFailed={keepBasemap} />
+          <div className="pointer-events-none absolute top-3 right-16 left-3 z-10 flex flex-col items-start gap-2.5 desk:top-4 desk:left-4 *:pointer-events-auto">
+            {mode === 'route' ? <LegLabelControl /> : null}
+            {status !== 'routing' ? <RouteHud frame={frame} /> : null}
+          </div>
+          <div className="absolute top-3 right-3 z-10 flex flex-col items-end gap-2.5 desk:top-4 desk:right-4">
+            <ZoomControl onZoomIn={() => map?.zoomIn()} onZoomOut={() => map?.zoomOut()} onFit={fitAll} />
+            <BasemapPicker />
+          </div>
+          {/* Clear of the attribution, which spans a narrow map until the first click folds it. */}
+          <div className="absolute bottom-14 left-3 z-10 desk:bottom-10 desk:left-4">
+            <GageLegend onZoomToGage={zoomToGage} />
+          </div>
+        </section>
+        <ResultsPanel geometryPoints={geometryPoints} />
+      </main>
       <WasmExplainer />
       <Toast />
-      <StatusBar geometryPoints={geometryPoints} />
-    </main>
+    </div>
   );
 }

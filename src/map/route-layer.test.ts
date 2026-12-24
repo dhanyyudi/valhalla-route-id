@@ -88,12 +88,12 @@ describe('routeTrack', () => {
 
 describe('legLabelText', () => {
   const leg = { index: 1, lengthKm: 12.5, timeSeconds: 900, speedKmh: 50 };
-  const arrival = { index: 2, offsetSeconds: 900, local: '2026-09-29T07:15', clock: '07:15' };
+  const arrival = { index: 2, offsetSeconds: 900, local: '2026-09-29T07:15', clock: '07:15', leaveOffsetSeconds: 900, leaveClock: '07:15' };
 
   it('shows speed, ETA or both', () => {
-    expect(legLabelText(leg, arrival, 'speed')).toBe('L2 · 50 km/j');
-    expect(legLabelText(leg, arrival, 'eta')).toBe('L2 · 15 mnt · tiba 07:15');
-    expect(legLabelText(leg, undefined, 'all')).toBe('L2 · 12,5 km · 15 mnt · 50 km/j');
+    expect(legLabelText(leg, arrival, 'speed')).toBe('Segmen 2 · 50 km/j');
+    expect(legLabelText(leg, arrival, 'eta')).toBe('Segmen 2 · 15 mnt · tiba 07:15');
+    expect(legLabelText(leg, undefined, 'all')).toBe('Segmen 2 · 12,5 km · 15 mnt · 50 km/j');
   });
 
   it('cycles the leg palette', () => {

@@ -13,10 +13,9 @@ import { CORRIDORS } from '../core/gage-corridors';
  * `queryRenderedFeatures` without a geometry returns everything in the viewport, which is exactly
  * the false "no crossings" reading this feature exists to prevent.
  *
- * Colour rule: red-terracotta while the constraint is active *and* the request is excluding the
- * corridors; yellow whenever it is not, so the layer states at a glance whether the route on screen
- * was asked to avoid these streets. (The first design used grey for the second state, which all but
- * vanished on the dark basemap.) Each corridor is drawn as a tinted, hatched buffer with a dashed
+ * Colour rule: red while the constraint is active *and* the request is excluding the corridors;
+ * yellow whenever it is not, so the layer states at a glance whether the route on screen was asked
+ * to avoid these streets. Each corridor is drawn as a tinted, hatched buffer with a dashed
  * edge, a glowing centre-line and its street name, and as a dot below street zoom, so the area stays
  * findable from the national view.
  */
@@ -35,10 +34,10 @@ const DOT = 'gage-dot';
 /** Every layer this module owns, bottom to top. */
 export const GAGE_LAYERS = [OUTLINE, HATCH, EDGE, GLOW, LINE, LABEL, DOT] as const;
 
-/** Brighter than the `--color-nb-terracotta` token so a hatched corridor reads on the dark basemap. */
-export const ACTIVE_COLOR = '#ff5a3c';
-/** The `--color-nb-yellow` token: corridors that exist but are not being avoided. */
-export const INACTIVE_COLOR = '#f2c14e';
+/** A cool red, so a corridor is not mistaken for the coral route line. */
+export const ACTIVE_COLOR = '#C2183C';
+/** Darker than the `--color-highlight` token, which disappears on the light basemap. */
+export const INACTIVE_COLOR = '#D9A514';
 
 const HATCH_ACTIVE = 'gage-hatch-active';
 const HATCH_INACTIVE = 'gage-hatch-inactive';
@@ -134,16 +133,13 @@ function ensureHatches(map: MapLibreMap): boolean {
  *
  * @param map - Loaded MapLibre map.
  * @param active - True while the constraint is active and the request excludes the corridors.
- * @returns The number of ring features drawn, or zero when the style was not loaded yet.
- * @remarks Callable before the map has a style, in which case it does nothing and returns zero:
- * `App` draws it again once `MapView` reports the style has loaded. The geometry comes from
+ * @returns The number of ring features drawn.
+ * @remarks Needs a loaded style: `App` calls it only with the map `MapView` handed over, which is
+ * withheld while a basemap is being replaced. The geometry comes from
  * `src/core/gage-corridors.ts` — the same artifact `findCorridorCrossings` and the request packer
  * read — so the drawing can never disagree with the report about where the corridors are.
  */
 export function drawGageLayer(map: MapLibreMap, active: boolean): number {
-  // The source is only ever added to a loaded style; recolouring an existing layer is safe either
-  // way, so this does not lock the layer out of an update that arrives during a style reload.
-  if (!map.getSource(SOURCE) && !map.isStyleLoaded()) return 0;
   const color = active ? ACTIVE_COLOR : INACTIVE_COLOR;
   const data = corridorFeatures();
   const existing = map.getSource(SOURCE) as { setData(data: unknown): void } | undefined;
@@ -181,20 +177,20 @@ export function drawGageLayer(map: MapLibreMap, active: boolean): number {
       layout: {
         'symbol-placement': 'line',
         'text-field': ['concat', 'GANJIL-GENAP · ', ['get', 'name']],
-        'text-font': ['Open Sans Bold', 'Arial Unicode MS Bold'],
+        'text-font': ['Noto Sans Bold'],
         'text-size': ['interpolate', ['linear'], ['zoom'], 12.5, 10, 16, 13],
         'text-letter-spacing': 0.04,
         'symbol-spacing': 320,
         'text-optional': true,
       },
-      paint: { 'text-color': '#111111', 'text-halo-color': color, 'text-halo-width': 2.2 },
+      paint: { 'text-color': '#1C1C1E', 'text-halo-color': '#FFFFFF', 'text-halo-width': 2.2 },
     });
     map.addLayer({
       id: DOT, type: 'circle', source: POINT_SOURCE, maxzoom: 11.5,
       paint: {
         'circle-radius': ['interpolate', ['linear'], ['zoom'], 4, 3, 11, 7],
         'circle-color': color,
-        'circle-stroke-color': '#111111',
+        'circle-stroke-color': '#1C1C1E',
         'circle-stroke-width': 2,
       },
     });
@@ -205,7 +201,6 @@ export function drawGageLayer(map: MapLibreMap, active: boolean): number {
   for (const layer of [OUTLINE] as const) if (map.getLayer(layer)) map.setPaintProperty(layer, 'fill-color', color);
   for (const layer of [EDGE, GLOW, LINE] as const) if (map.getLayer(layer)) map.setPaintProperty(layer, 'line-color', color);
   if (map.getLayer(HATCH)) map.setPaintProperty(HATCH, 'fill-pattern', active ? HATCH_ACTIVE : HATCH_INACTIVE);
-  if (map.getLayer(LABEL)) map.setPaintProperty(LABEL, 'text-halo-color', color);
   if (map.getLayer(DOT)) map.setPaintProperty(DOT, 'circle-color', color);
   return data.features.length;
 }
@@ -215,10 +210,15 @@ export function setGageVisible(map: MapLibreMap, visible: boolean): void {
   for (const layer of GAGE_LAYERS) if (map.getLayer(layer)) map.setLayoutProperty(layer, 'visibility', visible ? 'visible' : 'none');
 }
 
-const WINDOWS_TEXT = ACTIVE_WINDOWS.map(window => `${String(window.startHour).padStart(2, '0')}:00–${String(window.endHour).padStart(2, '0')}:00`).join(' & ');
+const WINDOWS_TEXT = ACTIVE_WINDOWS.map(window => `${String(window.startHour).padStart(2, '0')}:00-${String(window.endHour).padStart(2, '0')}:00`).join(' dan ');
+
+/** Maps that already listen: the listeners outlive a change of basemap, the layers do not. */
+const hovering = new WeakSet<MapLibreMap>();
 
 /** Name and rule on hover, so a corridor explains itself without the panel. */
 function installHover(map: MapLibreMap): void {
+  if (hovering.has(map)) return;
+  hovering.add(map);
   const popup = new Popup({ closeButton: false, closeOnClick: false, offset: 12, className: 'gage-popup' });
   const layers = [OUTLINE, LINE, DOT];
   const show = (event: { lngLat: { lng: number; lat: number }; features?: Array<{ properties?: Record<string, unknown> }> }) => {
@@ -226,7 +226,7 @@ function installHover(map: MapLibreMap): void {
     if (typeof name !== 'string') return;
     map.getCanvas().style.cursor = 'help';
     popup.setLngLat(event.lngLat)
-      .setHTML(`<strong>${name.replace(/[<>&]/g, '')}</strong><br>Ganjil-genap · Senin–Jumat ${WINDOWS_TEXT} WIB<br><span>Motor & skuter dikecualikan</span>`)
+      .setHTML(`<strong>${name.replace(/[<>&]/g, '')}</strong><br>Ganjil-genap Senin sampai Jumat<br>${WINDOWS_TEXT} WIB<br><span>Motor dan skuter bebas melintas</span>`)
       .addTo(map);
   };
   const hide = () => {

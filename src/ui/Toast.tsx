@@ -1,5 +1,6 @@
 import { useEffect } from 'react';
 import { create } from 'zustand';
+import { Icon } from './kit';
 
 interface ToastState {
   message: string | null;
@@ -33,9 +34,9 @@ export async function copyText(text: string, what: string): Promise<void> {
       area.remove();
       if (!ok) throw new Error('copy refused');
     }
-    useToast.getState().show(`${what} disalin ke clipboard.`);
+    useToast.getState().show(`${what} disalin.`);
   } catch {
-    useToast.getState().show(`${what} gagal disalin — izin clipboard ditolak browser.`, 'error');
+    useToast.getState().show(`${what} gagal disalin karena browser menolak akses ke papan klip.`, 'error');
   }
 }
 
@@ -45,7 +46,7 @@ export function Toast() {
   const nonce = useToast(state => state.nonce);
   useEffect(() => {
     if (!message) return;
-    const timer = setTimeout(() => useToast.getState().dismiss(), 2800);
+    const timer = setTimeout(() => useToast.getState().dismiss(), 4000);
     return () => clearTimeout(timer);
   }, [message, nonce]);
   if (!message) return null;
@@ -54,8 +55,11 @@ export function Toast() {
       key={nonce}
       role="status"
       data-testid="toast"
-      className={`nb-panel nb-toast absolute left-1/2 top-3 z-50 -translate-x-1/2 px-3 py-2 text-sm font-bold ${tone === 'error' ? 'bg-nb-terracotta text-nb-cream' : ''}`}
+      className={`enter fixed right-4 bottom-4 z-50 flex max-w-[calc(100vw-2rem)] items-center gap-3 rounded-[12px] border-2 border-border px-3.5 py-3 text-[14px] leading-5 desk:right-6 desk:bottom-6 ${tone === 'error' ? 'bg-surface text-text shadow-[4px_4px_0_#F2B8A8]' : 'bg-text text-text-inverse shadow-[4px_4px_0_#A9C6E8]'}`}
     >
+      <span className={`flex size-[22px] shrink-0 items-center justify-center rounded-pill border-2 ${tone === 'error' ? 'border-border bg-danger text-danger-ink' : 'border-text-inverse bg-success text-text'}`}>
+        <Icon size={11}>{tone === 'error' ? <path d="M7 7l10 10M17 7 7 17" /> : <path d="m4 12 5 5L20 6" />}</Icon>
+      </span>
       {message}
     </div>
   );

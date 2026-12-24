@@ -6,7 +6,7 @@ import path from 'node:path';
  * Browser acceptance test, run against the deployed Worker.
  *
  * One test, one route: paste Jakarta and Bandung, pick motorcycle, depart at 07:00, press
- * "Hitung rute", and require that the status bar reports a distance and a duration and that the
+ * "Hitung rute", and require that the engine report shows a distance and a duration and that the
  * map's route source actually holds decoded geometry.
  *
  * Point it somewhere else with E2E_BASE_URL (for example a local `pnpm preview`).
@@ -38,12 +38,13 @@ test('motorcycle Jakarta → Bandung departing 07:00 draws a route', async ({ pa
   }
   await expect(page.getByTestId('remove-waypoint-1')).toBeVisible();
 
+  await page.getByTestId('profile-select').click();
   await page.getByTestId('profile-motorcycle').click();
-  await expect(page.getByTestId('profile-motorcycle')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('profile-select')).toHaveText('Motor');
 
-  // 07:00 is a preset; it also switches the control into "depart at" mode.
-  await page.getByTestId('preset-7').click();
-  await expect(page.getByTestId('time-depart')).toHaveAttribute('aria-pressed', 'true');
+  // The date and the preset hours appear once a time is asked for.
+  await page.getByTestId('time-select').selectOption('depart');
+  await page.getByTestId('preset-select').selectOption('7');
   await expect(page.getByTestId('departure-input')).toHaveValue(/T07:00$/);
 
   const started = Date.now();
@@ -62,7 +63,7 @@ test('motorcycle Jakarta → Bandung departing 07:00 draws a route', async ({ pa
       break;
     }
     const distance = (await page.getByTestId('status-distance').textContent()) ?? '';
-    if (distance.trim() !== '—' && distance.trim() !== '') {
+    if (distance.trim() !== '-' && distance.trim() !== '') {
       outcome = 'done';
       break;
     }
@@ -87,9 +88,9 @@ test('motorcycle Jakarta → Bandung departing 07:00 draws a route', async ({ pa
   expect(distance).toMatch(/km$/);
   expect(duration).toMatch(/dtk/);
   expect(release).toBe(RELEASE);
-  expect(bytes).not.toBe('—');
+  expect(bytes).not.toBe('-');
   expect(coordinates).toBeGreaterThan(1_000);
-  // The route layer is drawn from the same call that fills this attribute, and the status bar
+  // The route layer is drawn from the same call that fills this attribute, and the engine report
   // counts the coordinates it decoded; a WebGL canvas cannot be queried from the page.
   expect(Number(geometry.replace(/\D/g, ''))).toBe(coordinates);
   // Instructions come back in English because the shipped WASM carries only the en-US locale.
