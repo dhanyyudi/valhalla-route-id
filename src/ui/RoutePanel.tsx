@@ -1,25 +1,30 @@
 import { useEffect, useMemo, useState } from 'react';
+import { CONTOUR_MINUTES, MIN_POINTS, type Mode } from '../core/analysis';
 import { describeCrossings } from '../core/gage-crossing';
-import { wibInstant } from '../core/gage-request';
-import { parsePointInput } from '../core/point-input';
-import type { TimeMode } from '../core/request-builder';
+import { wibInstant, type GagePlan } from '../core/gage-request';
 import type { PlateParity } from '../core/ganjil-genap';
-import { legFigures } from '../core/leg-timeline';
-import { encodeScenario } from '../core/share-url';
-import { legColor, routeTrack } from '../map/route-layer';
-import { MAX_WAYPOINTS, PROFILE_LABELS, PROFILE_OPTIONS, SLOW_PROFILES, isResultStale, resultMatchesStops, useScenario, withPresetHour, type OptionControl } from '../state/scenario';
-import { useExplainer } from './WasmExplainer';
-import { formatDuration, formatKilometers, formatShortDuration, formatSpeed } from './format';
-import { copyText } from './Toast';
-import { useTimeline, type Timeline } from './useTimeline';
+import { fromRows, parseCsv } from '../core/point-files';
+import { parsePointInput } from '../core/point-input';
+import { NAME_MAX, STOP_MINUTES_MAX, isVia, type TimeMode, type Waypoint } from '../core/request-builder';
+import {
+  PROFILE_LABELS, PROFILE_OPTIONS, SLOW_PROFILES, centerIndex, resultMatchesStops, stopLimit, stopLimitText, useScenario, withPresetHour, type OptionControl,
+} from '../state/scenario';
+import { useView } from '../state/view';
+import { formatDuration, formatLocalDateTime, stopLabel } from './format';
+import { ImportPoints, importErrorText, type ImportDraft } from './ImportPoints';
+import { Banner, Icon, Section, Switch } from './kit';
+import { VehiclePicker } from './VehiclePicker';
+import { shareUrl } from './share';
+import { copyText, useToast } from './Toast';
+import { useTimeline } from './useTimeline';
 
 /** Preset hours offered under the time control, as agreed in the plan. */
 const PRESETS = [6, 7, 12, 17];
 
-const TIME_MODES: Array<{ mode: TimeMode; label: string }> = [
-  { mode: 'now', label: 'Sekarang' },
-  { mode: 'depart', label: 'Berangkat' },
-  { mode: 'arrive', label: 'Tiba' },
+const TIME_MODES: Array<{ value: TimeMode; label: string }> = [
+  { value: 'now', label: 'Sekarang' },
+  { value: 'depart', label: 'Berangkat pada' },
+  { value: 'arrive', label: 'Tiba pada' },
 ];
 
 /** A counter that changes at every wall-clock minute while `active`. */
@@ -52,171 +57,218 @@ function useElapsed(running: boolean): number {
   return seconds;
 }
 
-/**
- * The inspector's control surface: waypoints, profile, time and the small costing-option set,
- * plus the run/cancel actions and the turn-by-turn list.
- */
+/** Everything that goes into a request: stops, vehicle, time, ganjil-genap and costing options. */
 export function RoutePanel() {
-  // On a phone the expanded panel covers nearly the whole map, so it starts folded there.
-  const [collapsed, setCollapsed] = useState(() => typeof matchMedia === 'function' && matchMedia('(max-width: 767px)').matches);
-  const waypoints = useScenario(state => state.waypoints);
+  const mode = useScenario(state => state.mode);
   const profile = useScenario(state => state.profile);
   const timeMode = useScenario(state => state.timeMode);
   const departure = useScenario(state => state.departure);
-  const status = useScenario(state => state.status);
-  const error = useScenario(state => state.error);
-  const result = useScenario(state => state.result);
-  const elapsed = useElapsed(status === 'routing');
-  const timeline = useTimeline();
-  const stale = useScenario(isResultStale);
-
-  const slow = SLOW_PROFILES.includes(profile);
-  const maneuvers = (result?.native.trip.legs ?? []).flatMap(leg => leg.maneuvers);
-  const summary = result?.native.trip.summary;
 
   return (
-    <section
+    <aside
       data-testid="route-panel"
-      className="nb-panel absolute left-2 top-2 z-20 max-h-[calc(100dvh-7rem)] w-[22rem] max-w-[calc(100vw-1rem)] overflow-y-auto p-3 text-sm md:left-4 md:top-4 md:p-4"
+      aria-label="Atur rute"
+      className="flex shrink-0 flex-col gap-5 bg-bg px-4 pt-3 max-desk:relative max-desk:z-10 max-desk:-mt-4 max-desk:rounded-t-[20px] desk:w-[360px] desk:overflow-y-auto desk:border-r-2 desk:px-5 desk:pt-5 border-border"
     >
-      <header className="flex items-start justify-between gap-2">
-        <div>
-          <h1 className="nb-title text-lg">Valhalla Route ID</h1>
-          <p className="text-xs opacity-70">Inspector rute Indonesia — Valhalla berjalan di browser.</p>
-          <button
-            type="button"
-            data-testid="open-explainer"
-            className="mt-1 text-xs font-bold underline decoration-2 underline-offset-2 hover:text-nb-terracotta"
-            onClick={() => useExplainer.getState().setOpen(true)}
-          >
-            ⓘ Apa itu Valhalla WASM &amp; kenapa rute pertama lama?
-          </button>
-        </div>
-        <button
-          type="button"
-          data-testid="toggle-panel"
-          aria-expanded={!collapsed}
-          className="nb-button shrink-0 px-2 py-1 text-xs"
-          onClick={() => setCollapsed(value => !value)}
-        >
-          {collapsed ? 'Buka' : 'Tutup'}
-        </button>
-      </header>
-
-      {collapsed ? (
-        <p className="mt-2 text-xs opacity-70">{waypoints.length} titik · {PROFILE_LABELS[profile]}</p>
-      ) : (
+      <div className="mx-auto h-[5px] w-11 rounded-pill bg-border-dashed desk:hidden" aria-hidden="true" />
+      <ModeChoice mode={mode} />
+      <Waypoints />
+      {mode === 'isochrone' ? <Reach /> : null}
+      <Profiles />
+      {mode === 'route' ? (
         <>
-          <Waypoints />
-          <Profiles />
           <TimeControl timeMode={timeMode} departure={departure} />
           <GanjilGenap />
-          <Options key={profile} profile={profile} />
-
-          {slow ? (
-            <p data-testid="route-warning" className="mt-2 border-3 border-nb-black bg-nb-yellow p-2 font-bold">
-              Profil {PROFILE_LABELS[profile]} sangat lambat di runtime ini: rute pendek pun bisa melewati batas waktu.
-              Gunakan Mobil atau Motor.
-            </p>
-          ) : null}
-
-          {error ? (
-            <p data-testid="panel-error" role="alert" className="mt-2 border-3 border-nb-black bg-nb-cream p-2 font-bold text-nb-terracotta">
-              {error.code}
-              {error.nativeCode === undefined ? '' : ` (native ${error.nativeCode})`}: {error.message}
-              {error.code === 'TIMEOUT' ? ' Profil ini terlalu lambat di sini — coba Mobil atau Motor.' : ''}
-            </p>
-          ) : null}
-
-          {summary ? (
-            <section className="mt-3 border-t-3 border-nb-black pt-2">
-              <h2 className="nb-title text-sm">Hasil</h2>
-              {stale ? (
-                <div data-testid="result-stale" role="status" className="mt-1 border-3 border-nb-black bg-nb-yellow p-2 text-xs font-bold">
-                  Rute di peta dihitung untuk titik atau pengaturan sebelumnya, jadi angkanya belum mengikuti perubahan terakhir.
-                  <button
-                    type="button"
-                    className="nb-button mt-1 block px-2 py-0.5 text-xs"
-                    disabled={waypoints.length < 2 || status === 'routing'}
-                    onClick={() => void useScenario.getState().run()}
-                  >
-                    Hitung ulang sekarang
-                  </button>
-                </div>
-              ) : null}
-              <p data-testid="result-summary">
-                {formatKilometers(summary.length)} · {formatDuration(summary.time)} · biaya {Math.round(Number(summary.cost ?? 0))}
-              </p>
-              {timeline ? <LegTable timeline={timeline} /> : null}
-              <ShareRow />
-              <h3 className="nb-title mt-2 text-xs">Petunjuk arah (English)</h3>
-              <p className="text-xs opacity-70">
-                Biner WASM ini hanya memuat locale en-US, jadi instruksi selalu bahasa Inggris; seluruh antarmuka tetap Bahasa Indonesia.
-              </p>
-              <ol data-testid="instructions" className="mt-1 max-h-56 overflow-y-auto pr-1">
-                {maneuvers.map((maneuver, index) => (
-                  <li key={index} className="border-b-2 border-dashed border-nb-black/30 py-1">
-                    <span className="font-bold">{maneuver.instruction}</span>
-                    <span className="block font-mono text-xs opacity-70">
-                      {maneuver.length.toLocaleString('id-ID', { maximumFractionDigits: 3 })} km · {formatDuration(maneuver.time)}
-                    </span>
-                  </li>
-                ))}
-              </ol>
-            </section>
-          ) : null}
-
-          {/*
-            The action row is the last child of the scrolling panel on purpose. `sticky bottom-0`
-            only pins an element while its static position is below the scrollport, so anything
-            rendered after it (the progress line, whose elapsed counter changes width every second)
-            kept pushing it around — visible, but never stable enough to click while a route ran.
-          */}
-          <div className="sticky bottom-0 mt-3 flex gap-2 bg-nb-cream pt-1">
-            <button
-              type="button"
-              data-testid="run"
-              className="nb-button flex-1"
-              disabled={waypoints.length < 2 || status === 'routing'}
-              onClick={() => void useScenario.getState().run()}
-            >
-              {status === 'routing' ? `Menghitung… ${formatDuration(elapsed)}` : 'Hitung rute'}
-            </button>
-            <button
-              type="button"
-              data-testid="copy-url"
-              title="Salin URL skenario ini (titik, profil, waktu, ganjil-genap, opsi)"
-              className="nb-button px-2 text-xs"
-              disabled={waypoints.length === 0}
-              onClick={() => void copyText(shareUrl(), 'URL rute')}
-            >
-              🔗 URL
-            </button>
-            {status === 'routing' ? (
-              <button
-                type="button"
-                data-testid="cancel"
-                className="nb-button bg-nb-terracotta text-nb-cream"
-                onClick={() => useScenario.getState().cancel()}
-              >
-                Batal
-              </button>
-            ) : null}
-          </div>
         </>
-      )}
-    </section>
+      ) : null}
+      <Options key={profile} profile={profile} />
+      <Actions />
+    </aside>
   );
 }
+
+const MODES: Array<{ mode: Mode; label: string; about: string }> = [
+  { mode: 'route', label: 'Rute', about: 'Jalur dari titik A ke B lewat semua titik di antaranya.' },
+  { mode: 'matrix', label: 'Matriks', about: 'Waktu dan jarak tempuh antara setiap pasangan titik. Jam berangkat dan ganjil-genap belum ikut dihitung.' },
+  { mode: 'isochrone', label: 'Jangkauan', about: 'Area yang bisa dicapai dari satu titik dalam beberapa menit. Jam berangkat dan ganjil-genap belum ikut dihitung.' },
+];
+
+/** Name of the thing each mode calculates, as the run button and the messages use it. */
+const MODE_NOUNS: Record<Mode, string> = { route: 'rute', matrix: 'matriks', isochrone: 'jangkauan' };
+
+function ModeChoice({ mode }: { mode: Mode }) {
+  const routing = useScenario(state => state.status === 'routing');
+  return (
+    <div className="flex flex-col gap-2">
+      <div role="group" aria-label="Yang dihitung" className="grid grid-cols-3 gap-1 rounded-md border-2 border-border bg-surface p-1">
+        {MODES.map(choice => (
+          <button
+            key={choice.mode}
+            type="button"
+            data-testid={`mode-${choice.mode}`}
+            aria-pressed={choice.mode === mode}
+            className="segment text-[13px] disabled:opacity-60"
+            disabled={routing}
+            onClick={() => useScenario.getState().setMode(choice.mode)}
+          >
+            {choice.label}
+          </button>
+        ))}
+      </div>
+      <p className="text-[12px] leading-[17px] text-text-muted">{MODES.find(choice => choice.mode === mode)?.about}</p>
+    </div>
+  );
+}
+
+/** The two inputs only an isochrone has: where it starts and how far it goes. */
+function Reach() {
+  const waypoints = useScenario(state => state.waypoints);
+  const contours = useScenario(state => state.contours);
+  const center = useScenario(centerIndex);
+  return (
+    <Section title="Jangkauan" testId="reach-block">
+      <label className="flex flex-col gap-1 text-[13px] leading-[18px]">
+        Dihitung dari
+        <select
+          data-testid="reach-center"
+          className="field w-full"
+          value={center}
+          disabled={waypoints.length === 0}
+          onChange={event => useScenario.getState().setCenter(Number(event.target.value))}
+        >
+          {waypoints.length === 0 ? <option value={0}>Belum ada titik</option> : null}
+          {waypoints.map((point, index) => (
+            <option key={index} value={index}>Titik {stopLabel(index, waypoints.length)}{point.label ? ` · ${point.label}` : ''}</option>
+          ))}
+        </select>
+      </label>
+      {/* Several can be chosen, which a native select only offers as an always-open list. */}
+      <div className="flex flex-col gap-1 text-[13px] leading-[18px]">
+        <span id="reach-label">Waktu tempuh</span>
+        <details className="group rounded-md border-2 border-border bg-surface">
+          <summary
+            data-testid="contour-summary"
+            aria-describedby="reach-label"
+            className="flex list-none items-center justify-between gap-3 rounded-md px-2.5 py-[7px] text-[14px] leading-5 max-desk:min-h-11 max-desk:text-[16px] [&::-webkit-details-marker]:hidden"
+          >
+            {contours.join(', ')} menit
+            <span className="transition-transform group-open:rotate-180"><Icon size={12}><path d="m5 9 7 7 7-7" /></Icon></span>
+          </summary>
+          <div role="group" aria-labelledby="reach-label" className="border-t-2 border-surface-sunken p-1">
+            {CONTOUR_MINUTES.map(minutes => {
+              const chosen = contours.includes(minutes);
+              return (
+                <label key={minutes} className="flex items-center gap-2.5 rounded-sm px-1.5 py-1 text-[14px] leading-5 hover:bg-surface-sunken max-desk:min-h-11">
+                  <input
+                    type="checkbox"
+                    data-testid={`contour-${minutes}`}
+                    className="size-4 accent-text"
+                    checked={chosen}
+                    // One must stay: a request without contours has nothing to answer.
+                    disabled={chosen && contours.length === 1}
+                    onChange={() => useScenario.getState().toggleContour(minutes)}
+                  />
+                  {minutes} menit
+                </label>
+              );
+            })}
+          </div>
+        </details>
+      </div>
+    </Section>
+  );
+}
+
+/** The one primary button of the screen, pinned to the bottom of the panel on a desktop. */
+function Actions() {
+  const waypoints = useScenario(state => state.waypoints);
+  const mode = useScenario(state => state.mode);
+  const status = useScenario(state => state.status);
+  const routing = status === 'routing';
+  const elapsed = useElapsed(routing);
+  const short = waypoints.length < MIN_POINTS[mode];
+
+  const run = () => {
+    void useScenario.getState().run();
+    // Below the three-column width the progress card is under this panel, often off screen.
+    if (matchMedia('(width < 1200px)').matches) {
+      const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+      document.querySelector('[data-testid="results-panel"]')?.scrollIntoView({ behavior: smooth ? 'smooth' : 'auto', block: 'start' });
+    }
+  };
+
+  return (
+    <div className="sticky bottom-0 z-10 -mx-4 mt-auto flex flex-col gap-2.5 border-t-2 border-border bg-bg px-4 py-4 desk:-mx-5 desk:px-5">
+      <div className="flex gap-2.5">
+        <button type="button" data-testid="run" className="btn btn-primary btn-press btn-run flex-1" disabled={short || routing} onClick={run}>
+          {routing ? `Menghitung… ${formatDuration(elapsed)}` : `Hitung ${MODE_NOUNS[mode]}`}
+          {routing ? null : <kbd className="font-mono text-[11px] font-normal max-desk:hidden">⌘ Enter</kbd>}
+        </button>
+        {routing ? (
+          <button type="button" data-testid="cancel" className="btn btn-danger btn-press btn-run" onClick={() => useScenario.getState().cancel()}>
+            Batal
+          </button>
+        ) : null}
+      </div>
+      <div className="flex items-baseline justify-between gap-3 text-[12px] leading-[17px] text-text-muted">
+        <span>{short ? `Perlu minimal ${MIN_POINTS[mode] === 1 ? 'satu' : 'dua'} titik.` : 'Dihitung di browser ini.'}</span>
+        <button
+          type="button"
+          data-testid="copy-url"
+          title="Tautan ini menyimpan semua titik dan pengaturan rute"
+          className="link shrink-0 text-text disabled:text-text-muted"
+          disabled={waypoints.length === 0}
+          onClick={() => void copyText(shareUrl(), 'Tautan rute')}
+        >
+          Salin tautan
+        </button>
+      </div>
+    </div>
+  );
+}
+
+const STOP_BADGE = {
+  start: 'border-surface bg-text text-surface shadow-[0_0_0_2px_#1C1C1E]',
+  via: 'border-border bg-surface',
+  end: 'border-border bg-highlight',
+};
 
 function Waypoints() {
   const [text, setText] = useState('');
   const [message, setMessage] = useState<string | null>(null);
+  const [draft, setDraft] = useState<ImportDraft | null>(null);
+  const [editing, setEditing] = useState<number | null>(null);
   const waypoints = useScenario(state => state.waypoints);
+  const mode = useScenario(state => state.mode);
+  const profile = useScenario(state => state.profile);
+  const routing = useScenario(state => state.status === 'routing');
   const timeline = useTimeline();
-  const stopsMatch = useScenario(resultMatchesStops);
+  const stopsMatch = useScenario(state => state.mode === 'route' && resultMatchesStops(state));
   // Clocks belong to the route on screen: once a stop is added, moved or removed they no longer apply.
-  const times = timeline && stopsMatch ? timeline.times : [];
+  const clockAt = (index: number) => (timeline && stopsMatch ? timeline.times[timeline.stops.indexOf(index)]?.clock : undefined);
+  const count = waypoints.length;
+  const limit = stopLimit(profile);
+
+  /** Cells copied from a spreadsheet arrive as several lines; one line stays a plain coordinate. */
+  const pasteRows = (event: React.ClipboardEvent) => {
+    const pasted = event.clipboardData.getData('text');
+    if (pasted.split(/\r?\n/).filter(line => line.trim()).length < 2) return;
+    event.preventDefault();
+    try {
+      const found = fromRows(parseCsv(pasted));
+      if (found.points.length === 0) throw new Error('no points');
+      setDraft({ found, from: 'teks yang ditempel' });
+      setMessage(null);
+    } catch (error) {
+      setMessage(error instanceof Error && error.message === 'columns' ? importErrorText(error) : 'Tidak ada koordinat yang bisa dibaca di teks itu.');
+    }
+  };
+
+  const optimize = async () => {
+    const outcome = await useScenario.getState().optimizeOrder();
+    if (outcome === 'changed') useToast.getState().show('Urutan titik diubah ke yang paling cepat.');
+    if (outcome === 'same') useToast.getState().show('Urutan titik sekarang sudah yang paling cepat.');
+  };
 
   const submit = (event: React.FormEvent) => {
     event.preventDefault();
@@ -226,7 +278,7 @@ function Waypoints() {
       return;
     }
     if (!useScenario.getState().addWaypoint(parsed.point)) {
-      setMessage(`Maksimal ${MAX_WAYPOINTS} titik per rute — hapus satu titik dulu.`);
+      setMessage(stopLimitText(useScenario.getState().profile));
       return;
     }
     setText('');
@@ -234,97 +286,230 @@ function Waypoints() {
   };
 
   return (
-    <section className="mt-3 border-t-3 border-nb-black pt-2">
-      <div className="flex items-center justify-between gap-2">
-        <h2 className="nb-title text-sm">Titik ({waypoints.length})</h2>
-        <div className="flex gap-1">
-          <button
-            type="button"
-            className="nb-button px-2 py-1 text-xs"
-            disabled={waypoints.length < 2}
-            onClick={() => useScenario.getState().reverseWaypoints()}
-          >
-            Balik urutan
-          </button>
-          <button
-            type="button"
-            data-testid="clear-waypoints"
-            className="nb-button px-2 py-1 text-xs"
-            disabled={waypoints.length === 0}
-            onClick={() => useScenario.getState().clearWaypoints()}
-          >
-            Hapus titik
-          </button>
-        </div>
-      </div>
-
-      {waypoints.length === 0 ? (
-        <p className="mt-1 text-xs opacity-70">Klik peta untuk menambah titik, atau tempel koordinat / tautan Google Maps.</p>
-      ) : (
-        <>
-        <p className="mt-1 text-xs opacity-70">Seret marker untuk memindah titik (rute dihitung ulang otomatis) · klik kanan marker untuk menghapus.</p>
-        <ol className="mt-1">
-          {waypoints.map((point, index) => (
-            <li key={`${point.lat},${point.lng},${index}`} className="flex items-center gap-2 border-b-2 border-dashed border-nb-black/30 py-1">
-              <span className="nb-badge">{index + 1}</span>
-              <span className="font-mono text-xs">{point.lat.toFixed(5)}, {point.lng.toFixed(5)}</span>
-              {times[index] ? (
-                <span data-testid={`waypoint-clock-${index}`} className="nb-chip" title={index === 0 ? 'Waktu berangkat' : index === waypoints.length - 1 ? 'Perkiraan tiba' : 'Perkiraan tiba/lanjut'}>
-                  {index === 0 ? 'berangkat' : 'tiba'} {times[index].clock}
-                </span>
-              ) : null}
-              <button
-                type="button"
-                aria-label={`Hapus titik ${index + 1}`}
-                data-testid={`remove-waypoint-${index}`}
-                className="nb-button ml-auto px-2 py-0.5 text-xs"
-                onClick={() => useScenario.getState().removeWaypoint(index)}
-              >
-                ×
-              </button>
-            </li>
-          ))}
+    <Section
+      title={count > 0 ? `Titik · ${count} dari ${limit}` : 'Titik'}
+      action={count > 0 ? (
+        <span className="flex shrink-0 gap-3">
+          <button type="button" className="link text-[12px]" disabled={count < 2} onClick={() => { setEditing(null); useScenario.getState().reverseWaypoints(); }}>Balik arah</button>
+          <button type="button" data-testid="clear-waypoints" className="link text-[12px]" onClick={() => { setEditing(null); useScenario.getState().clearWaypoints(); }}>Hapus semua</button>
+        </span>
+      ) : null}
+    >
+      {count > 0 ? (
+        <ol className="flex flex-col gap-2">
+          {waypoints.map((point, index) => {
+            const label = stopLabel(index, count);
+            const role = index === 0 ? 'start' : index === count - 1 ? 'end' : 'via';
+            const pass = isVia(waypoints, index);
+            const clock = clockAt(index);
+            const open = editing === index;
+            const place = role === 'start' ? 'Titik awal' : role === 'end' ? 'Tujuan' : `Titik ${label}`;
+            return (
+              // By position: an edited coordinate must not close the editor it was typed in.
+              <li key={index} className="rounded-md border-2 border-border bg-surface">
+                <div className="flex items-center gap-2 py-1.5 pr-1.5 pl-2.5">
+                  <span className={`flex size-6 shrink-0 items-center justify-center rounded-pill border-2 text-[11px] font-bold ${pass ? 'border-dashed' : ''} ${STOP_BADGE[role]}`}>{label}</span>
+                  <span className="flex min-w-0 flex-1 flex-col">
+                    <span className="truncate text-[14px] leading-[18px] font-bold" title={point.label}>
+                      {point.label ?? place}
+                      {point.label === undefined && role === 'via' ? <span className="font-normal text-text-muted"> · {pass ? 'lewat' : 'singgah'}</span> : null}
+                    </span>
+                    <span className="truncate font-mono text-[11px] leading-4 text-text-muted">
+                      {point.lat.toFixed(5)}, {point.lng.toFixed(5)}
+                    </span>
+                  </span>
+                  <span className="flex shrink-0 flex-col items-end font-mono text-[12px] leading-4">
+                    {clock ? (
+                      <span data-testid={`waypoint-clock-${index}`} className="font-bold" title={index === 0 ? 'Waktu berangkat' : 'Perkiraan tiba'}>{clock}</span>
+                    ) : null}
+                    {role === 'via' && !pass && point.stopMinutes ? <span className="text-[11px] text-text-muted" title="Waktu berhenti">+{point.stopMinutes} mnt</span> : null}
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`Ubah titik ${label}`}
+                    aria-expanded={open}
+                    data-testid={`edit-waypoint-${index}`}
+                    className="link shrink-0 text-[12px] desk:min-h-8"
+                    onClick={() => setEditing(open ? null : index)}
+                  >
+                    {open ? 'Tutup' : 'Ubah'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Hapus titik ${label}`}
+                    data-testid={`remove-waypoint-${index}`}
+                    className="flex size-8 shrink-0 items-center justify-center rounded-sm font-mono text-[16px] text-text-muted hover:bg-surface-sunken hover:text-text max-desk:size-11"
+                    onClick={() => { setEditing(null); useScenario.getState().removeWaypoint(index); }}
+                  >
+                    ×
+                  </button>
+                </div>
+                {open ? <WaypointEditor point={point} index={index} count={count} mode={mode} onMoved={setEditing} /> : null}
+              </li>
+            );
+          })}
         </ol>
-        </>
+      ) : (
+        <p className="rounded-md border-2 border-dashed border-border-dashed px-3 py-2.5 text-[13px] leading-[19px] text-text-muted">
+          {mode === 'isochrone' ? 'Klik peta untuk menaruh titik pusat jangkauannya.' : 'Klik peta untuk menaruh titik awal, lalu klik lagi untuk tujuan.'}
+        </p>
       )}
+      {mode === 'route' && count >= 4 ? (
+        <button
+          type="button"
+          data-testid="optimize-order"
+          title="Titik awal dan tujuan tidak berpindah"
+          className="btn btn-sm self-start"
+          disabled={routing || count > limit}
+          onClick={() => void optimize()}
+        >
+          Optimalkan urutan
+        </button>
+      ) : null}
 
-      <form className="mt-2 flex gap-1" onSubmit={submit}>
+      <form className="flex flex-wrap gap-x-2 gap-y-1" onSubmit={submit}>
+        <label htmlFor="paste-point" className="w-full text-[13px] leading-[18px]">Koordinat atau tautan Google Maps</label>
         <input
-          aria-label="Tempel koordinat atau tautan Google Maps"
+          id="paste-point"
+          aria-invalid={message ? true : undefined}
+          aria-describedby={message ? 'paste-message' : undefined}
           data-testid="paste-input"
-          className="nb-input min-w-0 flex-1 text-xs"
-          placeholder="-6.1754, 106.8272 atau tautan Maps"
+          className="field flex-1"
+          placeholder="mis. -6.1754, 106.8272"
           value={text}
-          onChange={event => setText(event.target.value)}
+          onChange={event => { setText(event.target.value); setMessage(null); }}
+          onPaste={pasteRows}
         />
-        <button type="submit" data-testid="paste-add" className="nb-button px-2 py-1 text-xs">Tambah</button>
+        <button type="submit" data-testid="paste-add" className="btn">Tambah</button>
       </form>
-      {message ? <p role="alert" className="mt-1 text-xs font-bold text-nb-terracotta">{message}</p> : null}
-    </section>
+      {message ? <p id="paste-message" role="alert" className="text-[13px] leading-[18px] font-semibold text-danger-ink">{message}</p> : null}
+      <ImportPoints draft={draft} onDraft={setDraft} />
+      {count > 0 ? (
+        <p className="text-[12px] leading-[17px] text-text-muted">
+          Seret titik di peta untuk memindahkannya<span className="max-desk:hidden">, atau klik kanan untuk menghapusnya</span>.
+        </p>
+      ) : null}
+    </Section>
+  );
+}
+
+const coordinateText = (point: Waypoint) => `${point.lat}, ${point.lng}`;
+
+/** Name, coordinates and stop of one point. Every field is saved as it is typed or left. */
+function WaypointEditor({ point, index, count, mode, onMoved }: { point: Waypoint; index: number; count: number; mode: Mode; onMoved: (index: number) => void }) {
+  const [place, setPlace] = useState(coordinateText(point));
+  const [message, setMessage] = useState<string | null>(null);
+  const { editWaypoint, moveWaypoint, shiftWaypoint } = useScenario.getState();
+  const between = index > 0 && index < count - 1;
+  const pass = between && point.via === true;
+
+  // The marker can be dragged while this is open, and moving the point swaps which one is edited.
+  useEffect(() => {
+    setPlace(coordinateText(point));
+    setMessage(null);
+  }, [point.lat, point.lng]);
+
+  const savePlace = () => {
+    if (place.trim() === coordinateText(point)) return;
+    const parsed = parsePointInput(place);
+    setMessage(parsed.ok ? null : parsed.message);
+    if (parsed.ok) moveWaypoint(index, parsed.point);
+  };
+  const shift = (by: -1 | 1) => {
+    shiftWaypoint(index, by);
+    onMoved(index + by);
+  };
+
+  return (
+    <div data-testid={`waypoint-editor-${index}`} className="flex flex-col gap-2.5 border-t-2 border-surface-sunken px-2.5 py-2.5">
+      <label className="flex flex-col gap-1 text-[13px] leading-[18px]">
+        Nama
+        <input
+          data-testid="edit-name"
+          className="field w-full"
+          maxLength={NAME_MAX}
+          placeholder="mis. Gudang Cakung"
+          value={point.label ?? ''}
+          onChange={event => editWaypoint(index, { label: event.target.value || undefined })}
+        />
+      </label>
+      <label className="flex flex-col gap-1 text-[13px] leading-[18px]">
+        Koordinat
+        <input
+          data-testid="edit-place"
+          className="field w-full font-mono"
+          aria-invalid={message ? true : undefined}
+          aria-describedby={message ? `edit-message-${index}` : undefined}
+          value={place}
+          onChange={event => setPlace(event.target.value)}
+          onBlur={savePlace}
+          onKeyDown={event => { if (event.key === 'Enter' && !event.metaKey && !event.ctrlKey) savePlace(); }}
+        />
+      </label>
+      {message ? <p id={`edit-message-${index}`} role="alert" className="text-[12px] leading-[17px] font-semibold text-danger-ink">{message}</p> : null}
+      {between && mode === 'route' ? (
+        <>
+          <Switch label="Hanya lewat, tidak berhenti" testId="edit-via" checked={pass} onChange={via => editWaypoint(index, { via: via || undefined })} />
+          {pass ? null : (
+            <label className="flex items-center justify-between gap-3 text-[14px] leading-5">
+              <span>Waktu berhenti <span className="text-text-muted">(menit)</span></span>
+              <input
+                type="number"
+                inputMode="numeric"
+                min="0"
+                max={STOP_MINUTES_MAX}
+                data-testid="edit-minutes"
+                className="field w-20"
+                placeholder="0"
+                value={point.stopMinutes ?? ''}
+                onChange={event => editWaypoint(index, { stopMinutes: Math.min(STOP_MINUTES_MAX, Math.max(0, Math.round(Number(event.target.value)))) || undefined })}
+              />
+            </label>
+          )}
+        </>
+      ) : null}
+      {count > 1 ? (
+        <div className="flex gap-2">
+          <button type="button" data-testid="edit-up" className="btn btn-sm flex-1" disabled={index === 0} onClick={() => shift(-1)}>Naik</button>
+          <button type="button" data-testid="edit-down" className="btn btn-sm flex-1" disabled={index === count - 1} onClick={() => shift(1)}>Turun</button>
+        </div>
+      ) : null}
+    </div>
   );
 }
 
 function Profiles() {
   const profile = useScenario(state => state.profile);
   return (
-    <section className="mt-3 border-t-3 border-nb-black pt-2">
-      <h2 className="nb-title text-sm">Profil</h2>
-      <div className="mt-1 grid grid-cols-3 gap-1">
-        {Object.entries(PROFILE_LABELS).map(([value, label]) => (
-          <button
-            key={value}
-            type="button"
-            data-testid={`profile-${value}`}
-            aria-pressed={profile === value}
-            className="nb-button nb-seg px-1 py-1 text-xs"
-            onClick={() => useScenario.getState().setProfile(value as keyof typeof PROFILE_LABELS)}
-          >
-            {label}
-            {SLOW_PROFILES.includes(value as keyof typeof PROFILE_LABELS) ? ' 🐌' : ''}
-          </button>
-        ))}
-      </div>
-    </section>
+    <div className="flex flex-col gap-2">
+      <VehiclePicker />
+      {SLOW_PROFILES.includes(profile) ? (
+        <Banner tone="warning" testId="route-warning">
+          <p>
+            <strong>Rute {PROFILE_LABELS[profile]} lambat dihitung di browser.</strong> Rute pendek pun bisa melewati batas waktu,
+            sedangkan Mobil dan Motor jauh lebih cepat.
+          </p>
+        </Banner>
+      ) : null}
+    </div>
+  );
+}
+
+/** One setting on one row: its name, and a native dropdown with the choices. */
+function Choice<Value extends string>({ label, testId, value, choices, onChange }: {
+  label: string;
+  testId: string;
+  value: Value;
+  choices: Array<{ value: Value; label: string }>;
+  onChange: (value: Value) => void;
+}) {
+  return (
+    <label className="flex items-center justify-between gap-3 text-[14px] leading-5 font-bold">
+      <span>{label}</span>
+      <select data-testid={testId} className="field w-44 max-desk:w-48" value={value} onChange={event => onChange(event.target.value as Value)}>
+        {choices.map(choice => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+      </select>
+    </label>
   );
 }
 
@@ -332,46 +517,34 @@ function TimeControl({ timeMode, departure }: { timeMode: TimeMode; departure: s
   // A cleared or half-typed `datetime-local` box must look wrong here, not only in the verdict
   // below: `planGageRequest` refuses to evaluate the rule without a readable time (M-6).
   const invalid = timeMode !== 'now' && wibInstant(departure) === null;
+  const preset = PRESETS.find(hour => departure.endsWith(`T${String(hour).padStart(2, '0')}:00`));
   return (
-    <section className="mt-3 border-t-3 border-nb-black pt-2">
-      <h2 className="nb-title text-sm">Waktu (waktu lokal dataset)</h2>
-      <div className="mt-1 grid grid-cols-3 gap-1">
-        {TIME_MODES.map(({ mode, label }) => (
-          <button
-            key={mode}
-            type="button"
-            data-testid={`time-${mode}`}
-            aria-pressed={timeMode === mode}
-            className="nb-button nb-seg px-1 py-1 text-xs"
-            onClick={() => useScenario.getState().setTime(mode)}
+    <div className="flex flex-col gap-2">
+      <Choice label="Waktu" testId="time-select" value={timeMode} choices={TIME_MODES} onChange={value => useScenario.getState().setTime(value)} />
+      {timeMode === 'now' ? null : (
+        <div className="flex gap-2">
+          <input
+            type="datetime-local"
+            aria-label={`${timeMode === 'arrive' ? 'Tanggal dan jam tiba' : 'Tanggal dan jam berangkat'}, jam setempat`}
+            aria-invalid={invalid || undefined}
+            data-testid="departure-input"
+            className="field flex-1"
+            value={departure}
+            onChange={event => useScenario.getState().setTime(timeMode, event.target.value)}
+          />
+          <select
+            aria-label="Jam cepat"
+            data-testid="preset-select"
+            className="field w-[92px] max-desk:w-28"
+            value={preset ?? ''}
+            onChange={event => useScenario.getState().setTime(timeMode, withPresetHour(departure, Number(event.target.value)))}
           >
-            {label}
-          </button>
-        ))}
-      </div>
-      <input
-        type="datetime-local"
-        aria-label="Waktu keberangkatan atau kedatangan"
-        data-testid="departure-input"
-        className={`nb-input mt-2 w-full text-xs${invalid ? ' border-nb-terracotta' : ''}`}
-        value={departure}
-        disabled={timeMode === 'now'}
-        onChange={event => useScenario.getState().setTime(timeMode, event.target.value)}
-      />
-      <div className="mt-1 flex flex-wrap gap-1">
-        {PRESETS.map(hour => (
-          <button
-            key={hour}
-            type="button"
-            data-testid={`preset-${hour}`}
-            className="nb-button px-2 py-1 text-xs"
-            onClick={() => useScenario.getState().setTime(timeMode === 'now' ? 'depart' : timeMode, withPresetHour(departure, hour))}
-          >
-            {String(hour).padStart(2, '0')}:00
-          </button>
-        ))}
-      </div>
-    </section>
+            <option value="" disabled>Jam</option>
+            {PRESETS.map(hour => <option key={hour} value={hour}>{String(hour).padStart(2, '0')}:00</option>)}
+          </select>
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -382,13 +555,26 @@ const PARITY_CHOICES: Array<{ value: PlateParity; label: string }> = [
   { value: 'off', label: 'Nonaktif' },
 ];
 
-/** Indonesian label and colour for each verdict the rule can return. */
-const STATUS_TEXT: Record<string, string> = {
-  exempt_profile: 'Dikecualikan',
-  inactive_time: 'Tidak berlaku',
-  allowed: 'Boleh melintas',
-  restricted: 'Kena ganjil-genap',
+/** Indonesian label and banner tone for each verdict the rule can return. */
+const VERDICTS: Record<string, { text: string; tone: 'success' | 'neutral' | 'danger' }> = {
+  exempt_profile: { text: 'Bebas ganjil-genap', tone: 'success' },
+  inactive_time: { text: 'Tidak berlaku', tone: 'neutral' },
+  allowed: { text: 'Boleh melintas', tone: 'success' },
+  restricted: { text: 'Kena ganjil-genap', tone: 'danger' },
 };
+
+const clockHour = (hour: number, minute = 0) => `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+
+/** `1 ring (8,4 km dari batas 10 km per permintaan)`: how much of the per-request budget a plan uses. */
+const ringBudget = (plan: GagePlan) =>
+  `${plan.excludePolygons.length} ring (${(plan.perimeterMeters / 1000).toLocaleString('id-ID', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} km dari batas 10 km per permintaan)`;
+
+/** Which corridors a plan avoids whole, and which only in part because of the budget. */
+function corridorNotes(plan: GagePlan): string {
+  const whole = plan.excluded.map(corridor => corridor.name).join(', ');
+  const partial = plan.partial.map(entry => `${entry.corridor.name} potongan ${entry.ringIndexes.map(index => index + 1).join('/')}`).join(', ');
+  return `${whole ? ` Dihindari seluruhnya: ${whole}.` : ''}${partial ? ` Dihindari sebagian: ${partial}.` : ''}`;
+}
 
 /**
  * The ganjil-genap block: plate parity, the rule's verdict for the simulated time, what the request
@@ -422,89 +608,67 @@ function GanjilGenap() {
   // Distinct corridors the request asked to avoid — `excluded` and `partial` never name the same
   // corridor, so the sum is the corridor count the sentence interpolates, not a ring count.
   const avoidedCorridors = plan.excluded.length + plan.partial.length;
+  const { evaluation } = plan;
+  const verdict = evaluation ? VERDICTS[evaluation.status] ?? { text: evaluation.status, tone: 'neutral' as const } : { text: 'Waktu belum lengkap', tone: 'danger' as const };
   return (
-    <section className="mt-3 border-t-3 border-nb-black pt-2" data-testid="gage-block">
-      <h2 className="nb-title text-sm">Ganjil-genap</h2>
-      <div className="mt-1 grid grid-cols-3 gap-1">
-        {PARITY_CHOICES.map(({ value, label }) => (
-          <button
-            key={value}
-            type="button"
-            data-testid={`parity-${value}`}
-            aria-pressed={plateParity === value}
-            className="nb-button nb-seg px-1 py-1 text-xs"
-            onClick={() => useScenario.getState().setPlateParity(value)}
-          >
-            {label}
-          </button>
-        ))}
+    <Section title="Ganjil-genap Jakarta" testId="gage-block">
+      <Choice label="Pelat" testId="parity-select" value={plateParity} choices={PARITY_CHOICES} onChange={value => useScenario.getState().setPlateParity(value)} />
+
+      <Banner tone={verdict.tone}>
+        <p data-testid="gage-status">
+          <strong>{verdict.text}</strong>
+          {evaluation ? ` · ${formatLocalDateTime(`${evaluation.parts.isoDate}T${clockHour(evaluation.parts.hour, evaluation.parts.minute)}`)} WIB` : ''}
+          {evaluation?.window ? ` · sesi ${evaluation.window.label.toLowerCase()} ${clockHour(evaluation.window.startHour)}-${clockHour(evaluation.window.endHour)}` : ''}
+        </p>
+        <p data-testid="gage-reason" role={plan.refusal ? 'alert' : undefined}>{evaluation?.reason ?? plan.refusal ?? ''}</p>
+      </Banner>
+
+      <div className="flex flex-col gap-1 text-[12px] leading-[17px] text-text-muted">
+        {plan.restricted ? (
+          <p data-testid="gage-request">
+            {result ? 'Perkiraan bila rute ini dijalankan ulang' : 'Perkiraan permintaan'}: exclude_polygons {ringBudget(plan)}.{corridorNotes(plan)}
+          </p>
+        ) : (
+          <p data-testid="gage-request">Permintaan tidak membawa exclude_polygons.</p>
+        )}
+
+        {/*
+          What the last run actually sent, which is not always what the line above says: before the
+          first route the plan is built from the waypoints, and after it from the route geometry, so a
+          second run of the same scenario can legitimately carry different rings. Showing only the
+          recomputed plan let the panel name Jl. Sudirman for a ring that belonged to Jl. Rasuna Said.
+        */}
+        {gage && gage.excludePolygons.length > 0 ? (
+          <p data-testid="gage-sent">
+            Dikirim pada rute terakhir: {ringBudget(gage)}.{corridorNotes(gage)}
+          </p>
+        ) : null}
+
+        {result && crossings ? (
+          <p data-testid="gage-crossing" className="font-semibold text-text">{describeCrossings(crossings, avoidedCorridors)}</p>
+        ) : null}
       </div>
-
-      <p data-testid="gage-status" className="mt-2 text-xs font-bold">
-        Status: {plan.evaluation ? STATUS_TEXT[plan.evaluation.status] ?? plan.evaluation.status : 'tidak dievaluasi'}
-        {plan.evaluation?.window ? ` · ${plan.evaluation.window.label} ${plan.evaluation.window.startHour}:00–${plan.evaluation.window.endHour}:00 WIB` : ''}
-        {plan.evaluation
-          ? ` · ${plan.evaluation.parts.isoDate} ${String(plan.evaluation.parts.hour).padStart(2, '0')}:${String(plan.evaluation.parts.minute).padStart(2, '0')} WIB`
-          : ''}
-      </p>
-      <p data-testid="gage-reason" className="mt-1 text-xs opacity-80">
-        {plan.evaluation?.reason ?? plan.refusal ?? ''}
-      </p>
-
-      {plan.refusal ? (
-        <p data-testid="gage-caution" role="alert" className="mt-1 font-bold text-nb-terracotta">
-          Isi waktu keberangkatan/kedatangan yang valid, atau pilih "Sekarang": selama tidak ada waktu
-          yang terbaca, ganjil-genap tidak dievaluasi dan rute tidak dihitung.
-        </p>
-      ) : null}
-
-      {plan.restricted ? (
-        <p data-testid="gage-request" className="mt-1 text-xs">
-          {result
-            ? `Perkiraan bila rute ini dijalankan ulang: exclude_polygons ${plan.excludePolygons.length} ring (${(plan.perimeterMeters / 1000).toFixed(1)} km dari batas 10 km per permintaan).`
-            : `Perkiraan permintaan: exclude_polygons ${plan.excludePolygons.length} ring (${(plan.perimeterMeters / 1000).toFixed(1)} km dari batas 10 km per permintaan).`}
-          {plan.excluded.length > 0 ? ` Ruas utuh: ${plan.excluded.map(corridor => corridor.name).join(', ')}.` : ''}
-          {plan.partial.length > 0
-            ? ` Sebagian (bukan seluruh ruas): ${plan.partial.map(entry => `${entry.corridor.name} potongan ${entry.ringIndexes.map(index => index + 1).join('/')}`).join(', ')}.`
-            : ''}
-        </p>
-      ) : (
-        <p data-testid="gage-request" className="mt-1 text-xs opacity-80">Permintaan tidak membawa exclude_polygons.</p>
-      )}
-
-      {/*
-        What the last run actually sent, which is not always what the line above says: before the
-        first route the plan is built from the waypoints, and after it from the route geometry, so a
-        second run of the same scenario can legitimately carry different rings. Showing only the
-        recomputed plan let the panel name Jl. Sudirman for a ring that belonged to Jl. Rasuna Said.
-      */}
-      {gage && gage.excludePolygons.length > 0 ? (
-        <p data-testid="gage-sent" className="mt-1 text-xs opacity-80">
-          Dikirim pada rute terakhir: {gage.excludePolygons.length} ring ({(gage.perimeterMeters / 1000).toFixed(1)} km dari batas 10 km per permintaan)
-          {gage.partial.length > 0
-            ? ` — sebagian: ${gage.partial.map(entry => `${entry.corridor.name} potongan ${entry.ringIndexes.map(index => index + 1).join('/')}`).join(', ')}`
-            : ''}
-          {gage.excluded.length > 0 ? ` — utuh: ${gage.excluded.map(corridor => corridor.name).join(', ')}` : ''}.
-        </p>
-      ) : null}
-
-      {result && crossings ? (
-        <p data-testid="gage-crossing" className="mt-1 text-xs font-bold">
-          {describeCrossings(crossings, avoidedCorridors)}
-        </p>
-      ) : null}
-    </section>
+    </Section>
   );
 }
 
 function Options({ profile }: { profile: keyof typeof PROFILE_OPTIONS }) {
+  const autoRoute = useView(state => state.autoRoute);
+  const mode = useScenario(state => state.mode);
   return (
-    <section className="mt-3 border-t-3 border-nb-black pt-2">
-      <h2 className="nb-title text-sm">Opsi costing ({PROFILE_LABELS[profile]})</h2>
-      <div className="mt-1 space-y-1">
+    <Section title={`Opsi · ${PROFILE_LABELS[profile]}`}>
+      <div className="flex flex-col gap-2.5 pb-1">
         {PROFILE_OPTIONS[profile].map(control => <OptionRow key={control.key} control={control} />)}
+        {mode === 'route' ? (
+          <Switch
+            label="Hitung ulang saat titik digeser"
+            testId="toggle-auto-route"
+            checked={autoRoute}
+            onChange={checked => useView.getState().setAutoRoute(checked)}
+          />
+        ) : null}
       </div>
-    </section>
+    </Section>
   );
 }
 
@@ -517,11 +681,11 @@ function OptionRow({ control }: { control: OptionControl }) {
 function PreferenceOption({ control }: { control: OptionControl }) {
   const value = useScenario(state => state.options[control.key]);
   return (
-    <label className="flex items-center justify-between gap-2 text-xs">
+    <label className="flex items-center justify-between gap-3 text-[14px] leading-5">
       <span>{control.label}</span>
       <select
         data-testid={`option-${control.key}`}
-        className="nb-input py-0.5"
+        className={`field w-28 rounded-sm px-1.5 py-1 text-[13px] max-desk:w-32 max-desk:text-[16px] ${value === undefined ? '' : 'bg-highlight-soft font-bold'}`}
         value={value === undefined ? '' : String(value)}
         onChange={event => useScenario.getState().setOption(control.key, event.target.value === '' ? undefined : Number(event.target.value))}
       >
@@ -536,16 +700,12 @@ function PreferenceOption({ control }: { control: OptionControl }) {
 function BooleanOption({ control }: { control: OptionControl }) {
   const value = useScenario(state => state.options[control.key]);
   return (
-    <label className="flex items-center justify-between gap-2 text-xs">
-      <span>{control.label}</span>
-      <input
-        type="checkbox"
-        data-testid={`option-${control.key}`}
-        className="size-5 accent-nb-terracotta"
-        checked={value === true}
-        onChange={event => useScenario.getState().setOption(control.key, event.target.checked ? true : undefined)}
-      />
-    </label>
+    <Switch
+      label={control.label}
+      testId={`option-${control.key}`}
+      checked={value === true}
+      onChange={checked => useScenario.getState().setOption(control.key, checked ? true : undefined)}
+    />
   );
 }
 
@@ -553,15 +713,15 @@ function NumberOption({ control }: { control: OptionControl }) {
   const value = useScenario(state => state.options[control.key]);
   const [text, setText] = useState(value === undefined ? '' : String(value));
   return (
-    <label className="flex items-center justify-between gap-2 text-xs">
-      <span>{control.label}{control.unit ? ` (${control.unit})` : ''}</span>
+    <label className="flex items-center justify-between gap-3 text-[14px] leading-5">
+      <span>{control.label}{control.unit ? <span className="text-text-muted"> ({control.unit})</span> : null}</span>
       <input
         type="number"
         inputMode="decimal"
         min="0"
         step="any"
         data-testid={`option-${control.key}`}
-        className="nb-input w-24 py-0.5"
+        className="field w-28 rounded-sm px-2 py-1 text-[13px] max-desk:w-32 max-desk:text-[16px]"
         placeholder={control.placeholder ?? ''}
         value={text}
         onChange={event => {
@@ -573,92 +733,4 @@ function NumberOption({ control }: { control: OptionControl }) {
       />
     </label>
   );
-}
-
-/** The inspector's own URL for the current scenario, as `src/core/share-url.ts` encodes it. */
-function shareUrl(): string {
-  const { waypoints, profile, timeMode, departure, plateParity, options } = useScenario.getState();
-  const numeric = Object.fromEntries(Object.entries(options).filter(([, value]) => typeof value !== 'string')) as Record<string, number | boolean>;
-  const query = encodeScenario({ waypoints, profile, timeMode, departure, plateParity, options: numeric });
-  return `${location.origin}${location.pathname}${query ? `?${query}` : ''}`;
-}
-
-/** Distance, time, mean speed and arrival clock for every leg, keyed to the map's leg colours. */
-function LegTable({ timeline }: { timeline: Timeline }) {
-  const { legs, times } = timeline;
-  return (
-    <div className="mt-2 overflow-x-auto">
-      <table data-testid="leg-table" className="w-full border-collapse text-xs [&_td]:px-1 [&_th]:px-1">
-        <thead>
-          <tr className="text-left">
-            <th className="py-0.5 pr-1">Leg</th>
-            <th className="py-0.5 pr-1 text-right">Jarak</th>
-            <th className="py-0.5 pr-1 text-right">Waktu</th>
-            <th className="py-0.5 pr-1 text-right">⌀ Kec.</th>
-            <th className="py-0.5 text-right">Tiba</th>
-          </tr>
-        </thead>
-        <tbody>
-          {legs.map(leg => (
-            <tr key={leg.index} data-testid={`leg-row-${leg.index}`} className="border-t-2 border-dashed border-nb-black/30">
-              <td className="py-0.5 pr-1 font-bold whitespace-nowrap">
-                <span className="mr-1 inline-block h-2.5 w-4 border-2 border-nb-black align-middle" style={{ background: legColor(leg.index) }} aria-hidden="true" />
-                {leg.index + 1}→{leg.index + 2}
-              </td>
-              <td className="py-0.5 pr-1 text-right font-mono whitespace-nowrap">{formatKilometers(leg.lengthKm)}</td>
-              <td className="py-0.5 pr-1 text-right font-mono whitespace-nowrap">{formatShortDuration(leg.timeSeconds)}</td>
-              <td className="py-0.5 pr-1 text-right font-mono whitespace-nowrap">{formatSpeed(leg.speedKmh)}</td>
-              <td className="py-0.5 text-right font-mono font-bold">{times[leg.index + 1]?.clock ?? '—'}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-      {times.length > 0 ? (
-        <p className="mt-1 text-xs opacity-70">
-          Berangkat {times[0].local.replace('T', ' ')} · jam dihitung dari waktu tempuh native tanpa waktu singgah.
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
-/** Copy the scenario URL, the exact request JSON, or the route as GeoJSON. */
-function ShareRow() {
-  return (
-    <div className="mt-2 flex flex-wrap gap-1">
-      <button type="button" data-testid="copy-url-result" className="nb-button min-h-0 px-2 py-1 text-xs" onClick={() => void copyText(shareUrl(), 'URL rute')}>
-        Salin URL rute
-      </button>
-      <button
-        type="button"
-        data-testid="copy-request"
-        className="nb-button min-h-0 px-2 py-1 text-xs"
-        onClick={() => void copyText(JSON.stringify(window.valhallaLastRequest?.() ?? null, null, 2), 'JSON permintaan Valhalla')}
-      >
-        Salin JSON permintaan
-      </button>
-      <button type="button" data-testid="copy-geojson" className="nb-button min-h-0 px-2 py-1 text-xs" onClick={() => void copyText(routeGeoJson(), 'GeoJSON rute')}>
-        Salin GeoJSON
-      </button>
-    </div>
-  );
-}
-
-/** The route on screen as a FeatureCollection: one LineString per leg, one Point per stop. */
-function routeGeoJson(): string {
-  const { result, waypoints } = useScenario.getState();
-  if (!result) return '';
-  const track = routeTrack(result);
-  const legs = legFigures(result);
-  return JSON.stringify({
-    type: 'FeatureCollection',
-    features: [
-      ...track.legs.map((leg, index) => ({
-        type: 'Feature',
-        properties: { leg: index + 1, color: legColor(index), length_km: legs[index]?.lengthKm, time_s: legs[index]?.timeSeconds },
-        geometry: { type: 'LineString', coordinates: leg.coordinates },
-      })),
-      ...waypoints.map((point, index) => ({ type: 'Feature', properties: { waypoint: index + 1 }, geometry: { type: 'Point', coordinates: [point.lng, point.lat] } })),
-    ],
-  });
 }

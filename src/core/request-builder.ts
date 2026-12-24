@@ -6,8 +6,30 @@ export type Profile = 'auto' | 'motorcycle' | 'motor_scooter' | 'truck' | 'bicyc
 /** How the request's `date_time` is derived: no time, a departure time, or an arrival time. */
 export type TimeMode = 'now' | 'depart' | 'arrive';
 
-/** A route stop. `label` is display-only; it is never sent to Valhalla. */
-export interface Waypoint { lng: number; lat: number; label?: string }
+/** Longest stop the editor, a file or a link can set, in minutes. */
+export const STOP_MINUTES_MAX = 480;
+/** Longest name of a stop, in characters. */
+export const NAME_MAX = 80;
+
+/** A route stop. `label` and `stopMinutes` are display-only; they are never sent to Valhalla. */
+export interface Waypoint {
+  lng: number;
+  lat: number;
+  /** Name from an imported file or typed in the editor. */
+  label?: string;
+  /** Minutes spent at a stop between A and B; the clocks after it move by as much. */
+  stopMinutes?: number;
+  /** The route only passes this point: it ends no segment and has no arrival. */
+  via?: boolean;
+}
+
+/** A and B are always real stops, also when a point marked `via` moves there. */
+export const isVia = (waypoints: ReadonlyArray<Pick<Waypoint, 'via'>>, index: number): boolean =>
+  index > 0 && index < waypoints.length - 1 && waypoints[index].via === true;
+
+/** Indexes of the points that start or end a segment: every point that is not only passed. */
+export const segmentStops = (waypoints: ReadonlyArray<Pick<Waypoint, 'via'>>): number[] =>
+  waypoints.flatMap((_, index) => (isVia(waypoints, index) ? [] : [index]));
 
 /** Everything one route request needs, independent of React, the SDK and the map. */
 export interface Scenario {
@@ -44,7 +66,10 @@ const DATE_TIME_TYPE: Record<Exclude<TimeMode, 'now'>, 1 | 2> = { depart: 1, arr
  */
 export function buildRouteRequest(scenario: Scenario): RouteRequest {
   const request: RouteRequest = {
-    locations: scenario.waypoints.map(point => ({ lat: point.lat, lon: point.lng })),
+    // `via` keeps native from splitting the trip into another leg at a point that is only passed.
+    locations: scenario.waypoints.map((point, index) => ({
+      lat: point.lat, lon: point.lng, ...(isVia(scenario.waypoints, index) ? { type: 'via' as const } : {}),
+    })),
     costing: scenario.profile,
     directions_options: { language: 'id-ID', units: 'kilometers' },
   };

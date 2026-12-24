@@ -141,8 +141,8 @@ describe('exempt profiles', () => {
       expect(restrictedTime.status).toBe('exempt_profile');
       expect(restrictedTime.window).toBeNull();
       expect(restrictedTime.reason).toContain('dibebaskan');
-      // The toggle is not silently ignored: the reason says the exemption is why nothing is excluded.
-      expect(restrictedTime.reason).toContain('tidak dikecualikan');
+      // The toggle is not silently ignored: the reason says the exemption is why nothing is avoided.
+      expect(restrictedTime.reason).toContain('tidak dihindari');
       // And it stays exempt outside the window too — same status, not a different one.
       expect(evaluate(`${EVEN_MONDAY} 12:00`, 'odd', profile).status).toBe('exempt_profile');
       expect(evaluate('2026-10-04 07:00', 'odd', profile).status).toBe('exempt_profile');

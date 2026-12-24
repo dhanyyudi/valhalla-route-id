@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { create } from 'zustand';
 import { useProcessLog } from '../state/process-log';
 import { useScenario } from '../state/scenario';
 import { formatBytes } from './format';
+import { Banner, Icon } from './kit';
 
 /**
  * "What is Valhalla WASM?" — why the first route takes a while and what happens meanwhile.
@@ -38,126 +39,153 @@ function seenBefore(): boolean {
 
 const STEPS: Array<{ title: string; body: string }> = [
   {
-    title: 'Mesin WASM dimuat',
-    body: 'Browser mengunduh mesin Valhalla (±9,6 MB, ±2,2 MB terkompresi) dan mengompilasinya di Web Worker. Sekali per sesi.',
+    title: 'Mesin diunduh',
+    body: 'Ukuran mesin Valhalla sekitar 9,6 MB, atau 2,2 MB setelah dikompresi. Browser mengunduhnya sekali per sesi, lalu mengompilasinya di Web Worker.',
   },
   {
     title: 'Indeks graf dibaca',
-    body: 'Header dan indeks arsip graf Indonesia dibaca, supaya mesin tahu di byte mana setiap tile berada. Belum ada jalan yang diunduh.',
+    body: 'Data jalan Indonesia dibagi menjadi banyak tile, dan letak setiap tile dicatat di indeks. Karena itu, indeksnya dibaca lebih dulu sebelum ada data jalan yang diunduh.',
   },
   {
-    title: 'Pencarian rute + unduh tile',
-    body: 'A* mencari jalur. Setiap kali pencarian masuk ke area baru, tile graf area itu diunduh saat itu juga — satu tile Jakarta bisa ±46 MB.',
+    title: 'Rute dicari',
+    body: 'Jalurnya dicari dengan algoritma A*. Setiap kali pencarian masuk ke area baru, tile area itu diunduh, dan satu tile Jakarta saja bisa mencapai 46 MB.',
   },
   {
-    title: 'Hasil & cache',
-    body: 'Tile yang sudah di-decode disimpan di memori (hingga 384 MB). Rute berikutnya di area yang sama biasanya selesai dalam hitungan detik.',
+    title: 'Tile disimpan di memori',
+    body: 'Tile yang sudah dibuka tetap disimpan, paling banyak 384 MB. Karena itu rute berikutnya di area yang sama biasanya selesai dalam hitungan detik.',
   },
 ];
 
-/** The full explanation, as a dialog. */
+/** The full explanation, as a dialog; below 1200px it rises from the bottom as a sheet. */
 export function WasmExplainer() {
   const open = useExplainer(state => state.open);
   const session = useProcessLog(state => state.session);
   const status = useScenario(state => state.status);
+  const panel = useRef<HTMLElement>(null);
   const close = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const { overflow } = document.body.style;
+    document.body.style.overflow = 'hidden';
     close.current?.focus();
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') useExplainer.getState().setOpen(false); };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') useExplainer.getState().setOpen(false);
+      // The close button is the dialog's only control, so Tab stays on it.
+      if (event.key === 'Tab') {
+        event.preventDefault();
+        close.current?.focus();
+      }
+    };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      document.body.style.overflow = overflow;
+      previous?.focus?.();
+    };
   }, [open]);
 
-  if (!open) return <WelcomeCard />;
+  if (!open) return null;
   return (
     <div
-      className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 p-3"
-      onClick={event => { if (event.target === event.currentTarget) useExplainer.getState().setOpen(false); }}
+      className="fixed inset-0 z-50 flex items-end justify-center bg-[rgba(28,28,30,0.4)] desk:items-center desk:p-6"
+      onMouseDown={event => { if (event.target === event.currentTarget) useExplainer.getState().setOpen(false); }}
     >
       <section
+        ref={panel}
         role="dialog"
         aria-modal="true"
         aria-labelledby="explainer-title"
         data-testid="wasm-explainer"
-        className="nb-panel nb-loader max-h-[calc(100dvh-1.5rem)] w-[min(40rem,100%)] overflow-y-auto p-4 text-sm"
+        className="sheet flex max-h-[90dvh] w-full flex-col gap-5 overflow-y-auto rounded-t-[16px] border-2 border-border bg-surface p-5 text-[14px] leading-[21px] text-text-body desk:max-w-[680px] desk:rounded-[16px] desk:p-7 desk:shadow-[6px_6px_0_#1C1C1E]"
       >
-        <header className="flex items-start gap-3">
-          <div className="flex-1">
-            <h2 id="explainer-title" className="nb-title text-lg">Apa itu Valhalla WASM?</h2>
-            <p className="mt-1">
-              <strong>Valhalla</strong> adalah mesin rute open-source (C++) yang biasanya berjalan di server. Di sini ia
-              dikompilasi ke <strong>WebAssembly</strong> dan berjalan <strong>di browser Anda sendiri</strong>, di Web Worker —
-              tidak ada server rute. Server hanya mengirim potongan data graf jalan; koordinat titik Anda tidak dikirim ke mana pun.
-            </p>
-          </div>
-          <button ref={close} type="button" data-testid="close-explainer" className="nb-button px-2 py-1 text-xs" onClick={() => useExplainer.getState().setOpen(false)}>
-            Tutup
+        <header className="flex items-start justify-between gap-5">
+          <h2 id="explainer-title" className="font-display text-[24px] leading-[30px] font-extrabold tracking-[-0.01em] text-text">Rute dihitung langsung di browsermu</h2>
+          <button
+            ref={close}
+            type="button"
+            aria-label="Tutup"
+            data-testid="close-explainer"
+            className="flex size-9 shrink-0 items-center justify-center max-desk:size-11 rounded-[8px] border-2 border-border text-text hover:bg-surface-sunken"
+            onClick={() => useExplainer.getState().setOpen(false)}
+          >
+            <Icon size={14}><path d="M6 6l12 12M18 6 6 18" /></Icon>
           </button>
         </header>
 
-        <h3 className="nb-title mt-4 text-sm">Kenapa rute pertama lama?</h3>
-        <p className="mt-1">
-          Semua yang biasanya sudah ada di server harus tiba dulu di browser: mesinnya, lalu graf jalan untuk area yang dilewati.
-          Rute Jakarta → Bandung membaca ±200 MB graf; di koneksi yang padat satu tile besar bisa butuh lebih dari semenit. Setelah
-          itu datanya ada di memori, jadi rute berikutnya di area yang sama jauh lebih cepat.
+        <p>
+          Valhalla adalah mesin rute sumber terbuka yang biasanya dipasang di server. Di aplikasi ini Valhalla dikompilasi ke WebAssembly
+          (WASM), sehingga perhitungannya berjalan di perangkatmu. Server hanya mengirim potongan data jalan, sedangkan titik yang kamu
+          taruh atau impor dari file tidak dikirim ke server rute mana pun.
         </p>
 
-        <ol className="mt-3 grid gap-2 sm:grid-cols-2">
-          {STEPS.map((step, index) => (
-            <li key={step.title} className="nb-step" data-state="done">
-              <span className="nb-step-icon" aria-hidden="true">{index + 1}</span>
-              <span className="block font-bold">{step.title}</span>
-              <span className="block text-xs opacity-80">{step.body}</span>
+        <Part title="Kenapa rute pertama lama?">
+          <p>
+            Browser harus mengunduh mesin dan data jalannya dulu. Untuk rute Jakarta ke Bandung, data yang dibaca sekitar 200 MB, dan pada
+            koneksi yang padat satu tile besar bisa butuh lebih dari semenit.
+          </p>
+          <ol className="grid gap-2.5 sm:grid-cols-2">
+            {STEPS.map((step, index) => (
+              <li key={step.title} className="flex flex-col gap-1 rounded-[12px] border-2 border-border bg-bg p-3.5">
+                <span className="flex items-center gap-2 font-bold text-text">
+                  <span className="flex size-6 shrink-0 items-center justify-center rounded-pill border-2 border-border bg-highlight text-[11px]" aria-hidden="true">{index + 1}</span>
+                  {step.title}
+                </span>
+                <span className="text-[13px] leading-[19px]">{step.body}</span>
+              </li>
+            ))}
+          </ol>
+        </Part>
+
+        <Part title="Supaya rute berikutnya cepat">
+          <ul className="flex list-disc flex-col gap-1 pl-5">
+            <li>Biarkan tab ini terbuka, karena data di memori hilang saat halaman dimuat ulang.</li>
+            <li>Kalau rute dibatalkan, data di memori ikut dihapus dan harus diunduh lagi.</li>
+            <li>
+              Pilih Mobil atau Motor jika memungkinkan, karena pencarian untuk Sepeda dan Jalan kaki melewati lebih banyak jalan dan bisa
+              melebihi batas waktu.
             </li>
-          ))}
-        </ol>
+          </ul>
+        </Part>
 
-        <h3 className="nb-title mt-4 text-sm">Tips supaya cepat</h3>
-        <ul className="mt-1 list-disc space-y-0.5 pl-5">
-          <li>Biarkan tab tetap terbuka: cache tile hilang saat halaman dimuat ulang.</li>
-          <li><strong>Batal</strong> menghentikan worker dan membuang cache-nya; rute berikutnya mengunduh ulang tile.</li>
-          <li>Mobil dan Motor paling cepat. Sepeda dan Jalan kaki menjelajah jauh lebih banyak jalan dan bisa melewati batas waktu.</li>
-          <li>Proses lengkapnya — setiap fase dan setiap tile — tercatat di <strong>Log proses</strong>.</li>
-        </ul>
-
-        <h3 className="nb-title mt-4 text-sm">Sesi ini</h3>
-        <p data-testid="explainer-session" className="mt-1 font-mono text-xs">
+        <p data-testid="explainer-session" className="rounded-md bg-surface-inverse px-3.5 py-3 font-mono text-[11px] leading-4 text-text-inverse">
           {status === 'routing'
-            ? 'Mesin sedang bekerja — lihat kartu progres dan log proses.'
+            ? 'Perhitungan sedang berjalan. Setiap tahap dan tile tercatat di tab Log WASM.'
             : session.ready
-              ? `Mesin siap · cache tile ${formatBytes(session.decodedCacheBytes)} · heap WASM puncak ${formatBytes(session.heapHighWaterBytes)}`
-              : 'Mesin belum dimuat (atau dibuang setelah Batal): ia diunduh saat rute berikutnya dihitung.'}
+              ? `Mesin siap · cache tile ${formatBytes(session.decodedCacheBytes)} · heap WASM tertinggi ${formatBytes(session.heapHighWaterBytes)}`
+              : 'Mesin belum dimuat. Browser akan mengunduhnya pada perhitungan pertama.'}
         </p>
       </section>
     </div>
   );
 }
 
-/** A small, non-blocking hint on the first visit; it never covers the panel or the run button. */
-function WelcomeCard() {
+function Part({ title, children }: { title: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-col gap-2.5">
+      <h3 className="text-[16px] leading-[22px] font-bold text-text">{title}</h3>
+      {children}
+    </div>
+  );
+}
+
+/** A small hint on the first visit, shown in the empty results panel until it is dismissed. */
+export function WelcomeCard() {
   const [visible, setVisible] = useState(() => !seenBefore());
   if (!visible) return null;
-  const dismiss = () => { markSeen(); setVisible(false); };
   return (
-    <aside
-      data-testid="welcome-card"
-      className="nb-panel nb-toast absolute bottom-20 left-1/2 z-30 w-[min(26rem,calc(100vw-1rem))] -translate-x-1/2 p-3 text-xs max-md:bottom-28"
-    >
-      <p className="nb-title text-sm">Rute dihitung di browser Anda</p>
-      <p className="mt-1">
-        Valhalla berjalan sebagai WebAssembly di perangkat ini. Rute pertama perlu mengunduh mesin dan graf jalan, jadi bisa
-        makan waktu; rute berikutnya jauh lebih cepat.
+    <Banner tone="info" testId="welcome-card">
+      <p>
+        <strong>Rute pertama akan lebih lama</strong> karena browser harus mengunduh mesin dan data jalannya dulu. Rute berikutnya di area
+        yang sama jauh lebih cepat.
       </p>
-      <div className="mt-2 flex gap-2">
-        <button type="button" data-testid="welcome-learn" className="nb-button flex-1 px-2 py-1 text-xs" onClick={() => { setVisible(false); useExplainer.getState().setOpen(true); }}>
-          Pelajari cara kerjanya
+      <div className="flex flex-wrap items-center gap-3">
+        <button type="button" data-testid="welcome-learn" className="btn btn-sm" onClick={() => { setVisible(false); useExplainer.getState().setOpen(true); }}>
+          Cara kerjanya
         </button>
-        <button type="button" data-testid="welcome-dismiss" className="nb-button px-2 py-1 text-xs" onClick={dismiss}>
-          Mengerti
-        </button>
+        <button type="button" data-testid="welcome-dismiss" className="link" onClick={() => { markSeen(); setVisible(false); }}>Tutup</button>
       </div>
-    </aside>
+    </Banner>
   );
 }

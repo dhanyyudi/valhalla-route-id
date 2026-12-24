@@ -6,7 +6,7 @@ import path from 'node:path';
  * Decoded-tile cache measurement, run against a deployed build.
  *
  * One route, one profile, one run, and every number the diagnosis needs: wall time from clicking
- * "Hitung rute" to the result appearing, the graph bytes the status bar reports,
+ * "Hitung rute" to the result appearing, the graph bytes the engine report shows,
  * `router.diagnostics()` (loader counters, decoded-cache hits, WASM heap high-water) and the tile
  * ids the progress line reveals. The same spec runs before and after a cache change, so the two
  * runs are the same measurement rather than two different ones.
@@ -62,8 +62,11 @@ test(`decoded-tile cache measurement: ${PROFILE} ${START} → ${END}`, async ({ 
     await page.getByTestId('paste-add').click();
   }
   await expect(page.getByTestId('remove-waypoint-1')).toBeVisible();
+  await page.getByTestId('profile-select').click();
   await page.getByTestId(`profile-${PROFILE}`).click();
-  await expect(page.getByTestId(`profile-${PROFILE}`)).toHaveAttribute('aria-pressed', 'true');
+  await page.getByTestId('profile-select').click();
+  await expect(page.getByTestId(`profile-${PROFILE}`)).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('Escape');
 
   const started = Date.now();
   await page.getByTestId('run').click();
@@ -79,7 +82,7 @@ test(`decoded-tile cache measurement: ${PROFILE} ${START} → ${END}`, async ({ 
       break;
     }
     const distance = ((await page.getByTestId('status-distance').textContent()) ?? '').trim();
-    if (distance !== '' && distance !== '—') {
+    if (distance !== '' && distance !== '-') {
       outcome = 'done';
       break;
     }

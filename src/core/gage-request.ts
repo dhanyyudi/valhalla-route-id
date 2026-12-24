@@ -42,7 +42,7 @@ export interface GageRequestInput {
 
 /** Indonesian reason shown when the time control holds no parseable WIB wall clock. */
 export const UNPARSEABLE_TIME_MESSAGE =
-  'Waktu berangkat/tiba tidak terbaca, jadi ganjil-genap tidak dievaluasi dan permintaan tidak membawa exclude_polygons. Isi waktu yang valid atau pilih "Sekarang".';
+  'Waktu berangkat atau tiba tidak terbaca, jadi ganjil-genap belum bisa diperiksa dan rute tidak dihitung. Lengkapi tanggal dan jamnya, atau pilih Sekarang.';
 
 /** Everything the panel and the request builder need to know about the constraint. */
 export interface GagePlan {

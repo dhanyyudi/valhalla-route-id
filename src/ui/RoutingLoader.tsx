@@ -1,25 +1,34 @@
 import { useEffect, useState } from 'react';
 import type { ProgressEvent as SdkProgress } from 'valhalla-browser';
 import { useProcessLog } from '../state/process-log';
-import { PROFILE_LABELS, useScenario } from '../state/scenario';
+import { PROFILE_LABELS, useScenario, type Task } from '../state/scenario';
+import { useView } from '../state/view';
 import { formatDuration } from './format';
+import { Icon } from './kit';
 import { useExplainer } from './WasmExplainer';
 
 /** The progress line's own wording; `e2e/*.spec.ts` reads it, including the ` · tile <id>` part. */
 export const PROGRESS_TEXT: Record<string, string> = {
   'loading-runtime': 'Memuat mesin Valhalla (WASM)…',
-  'initializing-graph': 'Menyiapkan graf…',
-  'fetching-tile': 'Mengunduh tile graf…',
+  'initializing-graph': 'Membaca indeks graf…',
+  'fetching-tile': 'Mengunduh data jalan…',
   routing: 'Menghitung rute…',
+};
+
+const TASK_TEXT: Record<Task, string> = {
+  route: PROGRESS_TEXT.routing,
+  matrix: 'Menghitung matriks…',
+  isochrone: 'Menghitung jangkauan…',
+  optimize: 'Mencari urutan tercepat…',
 };
 
 type Phase = SdkProgress['phase'];
 
 /** Steps in the order a cold session goes through them. */
-const STEPS: Array<{ phases: Phase[]; title: string; hint: string }> = [
-  { phases: ['loading-runtime'], title: 'Mesin WASM', hint: 'Unduh & kompilasi Valhalla ke WebAssembly' },
-  { phases: ['initializing-graph'], title: 'Indeks graf', hint: 'Header dan indeks arsip tile' },
-  { phases: ['routing', 'fetching-tile'], title: 'Pencarian rute', hint: 'A* di graf; tile diunduh sesuai kebutuhan' },
+const STEPS: Array<{ phases: Phase[]; title: string }> = [
+  { phases: ['loading-runtime'], title: 'Mesin WASM' },
+  { phases: ['initializing-graph'], title: 'Indeks graf' },
+  { phases: ['routing', 'fetching-tile'], title: 'Perhitungan' },
 ];
 
 /** 100 ms ticks while `running`, as elapsed milliseconds. */
@@ -44,7 +53,8 @@ export function RoutingLoader() {
   const status = useScenario(state => state.status);
   const progress = useScenario(state => state.progress);
   const profile = useScenario(state => state.profile);
-  const waypoints = useScenario(state => state.waypoints.length);
+  const task = useScenario(state => state.task);
+  const waypoints = useScenario(state => (state.task === 'isochrone' ? 1 : state.waypoints.length));
   const rerunQueued = useScenario(state => state.rerunQueued);
   const run = useProcessLog(state => state.run);
   const routing = status === 'routing';
@@ -54,88 +64,64 @@ export function RoutingLoader() {
   const current = progress?.phase ?? null;
   const currentStep = current ? STEPS.findIndex(step => step.phases.includes(current)) : -1;
   const seen = (step: (typeof STEPS)[number]) => step.phases.some(phase => run?.phases[phase] !== undefined);
-  const phaseText = PROGRESS_TEXT[current ?? 'routing'] ?? 'Bekerja…';
+  const phaseText = !current || current === 'routing' ? TASK_TEXT[task] : PROGRESS_TEXT[current] ?? TASK_TEXT[task];
   const seconds = Math.floor(elapsed / 1000);
   // A cold session is loading the engine or reading the graph index: the slow, one-off part.
   const cold = run?.phases['loading-runtime'] !== undefined || (run?.tiles ?? 0) > 0;
 
   return (
-    <section
-      data-testid="routing-loader"
-      aria-live="polite"
-      className="nb-panel nb-loader absolute left-1/2 top-3 z-30 w-[min(30rem,calc(100vw-1rem))] -translate-x-1/2 p-3 text-sm max-md:top-auto max-md:bottom-20"
-    >
-      <div className="flex items-center gap-3">
-        <RouteGlyph />
+    <section data-testid="routing-loader" className="card enter flex shrink-0 flex-col gap-3 p-4">
+      <svg width="100%" height="28" viewBox="0 0 240 28" fill="none" aria-hidden="true">
+        <path className="route-dash" d="M6 20 C 50 4, 90 26, 130 12 S 210 6, 234 16" stroke="#E8825F" strokeWidth="4" strokeLinecap="round" strokeDasharray="10 8" />
+        <circle cx="6" cy="20" r="5" fill="#FFFFFF" stroke="#1C1C1E" strokeWidth="2" />
+        <circle cx="234" cy="16" r="5" fill="#F2DE9B" stroke="#1C1C1E" strokeWidth="2" />
+      </svg>
+
+      <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <p className="nb-title text-sm">Valhalla WASM bekerja</p>
-          <p data-testid="progress" role="status" className="truncate font-bold">
+          <p data-testid="progress" role="status" className="text-[15px] leading-5 font-bold break-words">
             {phaseText}
             {progress?.tileId ? ` · tile ${progress.tileId}` : ''} · {formatDuration(seconds)}
           </p>
-          <p className="text-xs opacity-70">
-            {waypoints} titik · {PROFILE_LABELS[profile]} · {(elapsed / 1000).toFixed(1)} dtk
-            {rerunQueued ? ' · rute ulang menunggu' : ''}
+          <p className="mt-0.5 text-[12px] leading-[17px] text-text-muted">
+            {waypoints} titik · {PROFILE_LABELS[profile]}
+            {rerunQueued ? ' · akan dihitung ulang setelah ini' : ''}
           </p>
         </div>
-        <div className="text-right">
-          <p className="nb-title text-2xl leading-none" data-testid="loader-tiles">{run?.tiles ?? 0}</p>
-          <p className="text-[0.65rem] font-bold uppercase opacity-70">tile</p>
-        </div>
+        <p className="shrink-0 text-right">
+          <span className="block font-display text-[22px] leading-6 font-extrabold" data-testid="loader-tiles">{run?.tiles ?? 0}</span>
+          <span className="block font-mono text-[10px] leading-4 text-text-muted">TILE</span>
+        </p>
       </div>
 
-      <ol className="mt-3 grid grid-cols-3 gap-1">
+      <ol className="flex flex-col gap-1.5">
         {STEPS.map((step, index) => {
           const state = index === currentStep ? 'active' : seen(step) || index < currentStep ? 'done' : 'pending';
           const skipped = state === 'done' && !seen(step);
           return (
-            <li key={step.title} data-state={state} className="nb-step" title={step.hint}>
-              <span className="nb-step-icon" aria-hidden="true">{state === 'done' ? '✓' : state === 'active' ? '' : index + 1}</span>
-              <span className="block font-bold leading-tight">{step.title}</span>
-              <span className="block text-[0.65rem] leading-tight opacity-70">
-                {state === 'active' ? (step.phases.includes('fetching-tile') && run?.lastTile ? `tile ${run.lastTile}` : 'berjalan…') : skipped ? 'siap (sesi hangat)' : state === 'done' ? 'selesai' : 'menunggu'}
+            <li key={step.title} data-state={state} className={`flex items-center gap-2.5 text-[13px] leading-[18px] ${state === 'pending' ? 'text-text-muted' : ''}`}>
+              <span
+                aria-hidden="true"
+                className={`flex size-[22px] shrink-0 items-center justify-center rounded-pill border-2 font-mono text-[10px] font-bold ${state === 'done' ? 'border-border bg-success' : state === 'active' ? 'border-border bg-highlight' : 'border-border-dashed'}`}
+              >
+                {state === 'done' ? <Icon size={11}><path d="m4 12 5 5L20 6" /></Icon> : index + 1}
+              </span>
+              <span className={`flex-1 ${state === 'active' ? 'font-bold' : ''}`}>{step.title}</span>
+              <span className="font-mono text-[11px] text-text-muted">
+                {state === 'active' ? 'berjalan' : skipped ? 'sudah siap' : state === 'done' ? 'selesai' : 'menunggu'}
               </span>
             </li>
           );
         })}
       </ol>
 
-      <div className="nb-bar mt-3" aria-hidden="true"><span /></div>
-
-      <div className="mt-3 flex gap-2">
-        <button
-          type="button"
-          data-testid="loader-why"
-          className={`nb-button px-2 py-1 text-xs ${cold ? 'bg-nb-cream' : ''}`}
-          onClick={() => useExplainer.getState().setOpen(true)}
-        >
-          {cold ? 'Kenapa lama?' : 'Cara kerja'}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+        <button type="button" data-testid="loader-why" className="link" onClick={() => useExplainer.getState().setOpen(true)}>
+          {cold ? 'Kenapa lama?' : 'Cara kerjanya'}
         </button>
-        <button type="button" className="nb-button flex-1 px-2 py-1 text-xs" onClick={() => useProcessLog.getState().setOpen(true)}>
-          Lihat log proses
-        </button>
-        <button
-          type="button"
-          data-testid="loader-cancel"
-          className="nb-button bg-nb-terracotta px-2 py-1 text-xs text-nb-cream"
-          onClick={() => useScenario.getState().cancel()}
-        >
-          Batal
-        </button>
+        <button type="button" className="link" onClick={() => useView.getState().setResultsTab('log')}>Lihat log</button>
+        <button type="button" data-testid="loader-cancel" className="link ml-auto text-danger-ink" onClick={() => useScenario.getState().cancel()}>Batal</button>
       </div>
     </section>
-  );
-}
-
-/** A little road with a vehicle driving along it, looping while the engine works. */
-function RouteGlyph() {
-  return (
-    <svg viewBox="0 0 64 40" className="nb-glyph h-10 w-16 shrink-0" aria-hidden="true">
-      <path d="M4 32 C 18 32, 18 8, 32 8 S 46 32, 60 32" fill="none" stroke="#111111" strokeWidth="7" strokeLinecap="round" />
-      <path className="nb-glyph-road" d="M4 32 C 18 32, 18 8, 32 8 S 46 32, 60 32" fill="none" stroke="#f2c14e" strokeWidth="2" strokeDasharray="4 4" strokeLinecap="round" />
-      <circle r="4.5" fill="#f5efe6" stroke="#111111" strokeWidth="2">
-        <animateMotion dur="1.6s" repeatCount="indefinite" path="M4 32 C 18 32, 18 8, 32 8 S 46 32, 60 32" />
-      </circle>
-    </svg>
   );
 }

@@ -163,12 +163,12 @@ function parityLabel(parity: Exclude<PlateParity, 'off'>): string {
  */
 export function evaluateGanjilGenap(input: GanjilGenapInput): GanjilGenapEvaluation {
   const parts = wibParts(input.at);
-  const schedule = 'Berlaku Senin–Jumat 06:00–10:00 dan 16:00–21:00 WIB.';
+  const schedule = 'Aturannya berlaku Senin sampai Jumat, pukul 06:00-10:00 dan 16:00-21:00 WIB.';
 
   if (EXEMPT_PROFILES.includes(input.profile)) {
     return {
       status: 'exempt_profile',
-      reason: `Profil ${input.profile === 'motorcycle' ? 'motor' : 'skuter'} dibebaskan dari ganjil-genap (Pergub DKI 88/2019), jadi ruas jalan ganjil-genap tidak dikecualikan. ${schedule}`,
+      reason: `${input.profile === 'motorcycle' ? 'Motor' : 'Skuter'} dibebaskan dari ganjil-genap (Pergub DKI 88/2019), jadi ruas jalannya tidak dihindari. ${schedule}`,
       window: null,
       parts,
     };
@@ -176,7 +176,7 @@ export function evaluateGanjilGenap(input: GanjilGenapInput): GanjilGenapEvaluat
   if (input.plateParity === 'off') {
     return {
       status: 'inactive_time',
-      reason: `Ganjil-genap dimatikan untuk skenario ini, jadi tidak ada ruas jalan yang dikecualikan. ${schedule}`,
+      reason: `Ganjil-genap dimatikan, jadi tidak ada ruas jalan yang dihindari. ${schedule}`,
       window: null,
       parts,
     };
@@ -187,8 +187,8 @@ export function evaluateGanjilGenap(input: GanjilGenapInput): GanjilGenapEvaluat
     return {
       status: 'inactive_time',
       reason: weekend
-        ? `Ganjil-genap tidak berlaku pada akhir pekan (${parts.isoDate}), jadi tidak ada ruas jalan yang dikecualikan. ${schedule}`
-        : `Di luar jam berlaku WIB (${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')} pada ${parts.isoDate}), jadi tidak ada ruas jalan yang dikecualikan. ${schedule}`,
+        ? `Ganjil-genap tidak berlaku pada akhir pekan, jadi tidak ada ruas jalan yang dihindari. ${schedule}`
+        : `Pukul ${String(parts.hour).padStart(2, '0')}:${String(parts.minute).padStart(2, '0')} WIB berada di luar jam ganjil-genap, jadi tidak ada ruas jalan yang dihindari. ${schedule}`,
       window: null,
       parts,
     };
@@ -196,7 +196,7 @@ export function evaluateGanjilGenap(input: GanjilGenapInput): GanjilGenapEvaluat
   if (input.route && input.route.length > 0 && !input.route.some(([lng, lat]) => isInJakartaRegion({ lng, lat }))) {
     return {
       status: 'inactive_time',
-      reason: `Semua titik berada di luar area Jakarta/Jabodetabek, jadi ganjil-genap tidak berlaku meski sedang jam aktif. ${schedule}`,
+      reason: `Semua titik berada di luar area Jakarta dan sekitarnya, jadi ganjil-genap tidak berlaku walaupun jamnya sedang aktif. ${schedule}`,
       window: null,
       parts,
     };
@@ -204,14 +204,14 @@ export function evaluateGanjilGenap(input: GanjilGenapInput): GanjilGenapEvaluat
   if (input.plateParity === parts.dateParity) {
     return {
       status: 'allowed',
-      reason: `Plat ${parityLabel(input.plateParity)} boleh melintas: tanggal ${parts.dateNumber} juga ${parityLabel(parts.dateParity)}. Sesi ${window.label.toLowerCase()} ${window.startHour}:00–${window.endHour}:00 WIB.`,
+      reason: `Pelat ${parityLabel(input.plateParity)} boleh melintas karena tanggal ${parts.dateNumber} juga ${parityLabel(parts.dateParity)}.`,
       window,
       parts,
     };
   }
   return {
     status: 'restricted',
-    reason: `Plat ${parityLabel(input.plateParity)} dilarang melintas: tanggal ${parts.dateNumber} ${parityLabel(parts.dateParity)}. Ruas jalan ganjil-genap dikecualikan untuk permintaan ini (sesi ${window.label.toLowerCase()} ${window.startHour}:00–${window.endHour}:00 WIB).`,
+    reason: `Pelat ${parityLabel(input.plateParity)} dilarang melintas karena tanggal ${parts.dateNumber} ${parityLabel(parts.dateParity)}. Saat rute dihitung, ruas ganjil-genap di sekitarnya akan dihindari.`,
     window,
     parts,
   };

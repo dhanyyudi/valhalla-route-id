@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type { ProgressEvent as SdkProgress, RouteResult } from 'valhalla-browser';
-import { buildRouteRequest, type Profile, type TimeMode, type Waypoint } from '../core/request-builder';
+import { CONTOUR_MINUTES, MIN_POINTS, buildIsochroneRequest, buildMatrixRequest, isochroneBands, matrixCells, optimizedOrder, type Mode } from '../core/analysis';
+import { buildRouteRequest, isVia, type Profile, type TimeMode, type Waypoint } from '../core/request-builder';
 import { planGageRequest, type GagePlan } from '../core/gage-request';
 import { findCorridorCrossings, type CrossingReport } from '../core/gage-crossing';
 import { type LngLat } from '../core/gage-geometry';
@@ -91,7 +92,32 @@ export interface ResultInputs {
   plateParity: PlateParity;
 }
 
+/** A matrix or isochrone on screen, with what it was calculated for. */
+export interface Analysis {
+  result: RouteResult;
+  /** Every stop for a matrix, only the centre for an isochrone. */
+  waypoints: Waypoint[];
+  profile: Profile;
+  options: Record<string, OptionValue>;
+  contours: number[];
+}
+
+/** What the engine is calculating, for the words of the loader. */
+export type Task = Mode | 'optimize';
+
 export interface ScenarioState {
+  /** What the run button calculates. */
+  mode: Mode;
+  /** The calculation in progress, or the last one. */
+  task: Task;
+  matrix: Analysis | null;
+  isochrone: Analysis | null;
+  /** Travel times of the isochrone, in minutes. */
+  contours: number[];
+  /** Index of the stop an isochrone starts from; read it with {@link centerIndex}. */
+  center: number;
+  /** The last request of each mode, for the JSON tab. */
+  requests: Partial<Record<Mode, unknown>>;
   waypoints: Waypoint[];
   profile: Profile;
   timeMode: TimeMode;
@@ -120,9 +146,27 @@ export interface ScenarioState {
   addWaypoint(point: Waypoint): boolean;
   /** Move one stop, e.g. after its marker was dragged. */
   moveWaypoint(index: number, point: Waypoint): void;
+  /** Change the name, the stop minutes or the kind of one stop. */
+  editWaypoint(index: number, patch: Partial<Pick<Waypoint, 'label' | 'stopMinutes' | 'via'>>): void;
+  /** Swap one stop with the one before (-1) or after it (1). */
+  shiftWaypoint(index: number, by: -1 | 1): void;
+  /**
+   * Take a list of stops from a file.
+   * @returns How many of them did not fit under the stop limit.
+   */
+  importWaypoints(points: Waypoint[], replace: boolean): number;
   removeWaypoint(index: number): void;
   reverseWaypoints(): void;
   clearWaypoints(): void;
+  setMode(mode: Mode): void;
+  setCenter(index: number): void;
+  /** Add or remove one contour; the last one cannot be removed. */
+  toggleContour(minutes: number): void;
+  /**
+   * Let the engine choose the fastest order of the stops between A and B, then route in that order.
+   * @returns What happened to the list, or null when nothing was calculated.
+   */
+  optimizeOrder(): Promise<'changed' | 'same' | null>;
   setProfile(profile: Profile): void;
   setTime(timeMode: TimeMode, departure?: string): void;
   setOption(key: string, value: OptionValue | undefined): void;
@@ -143,7 +187,21 @@ export interface ScenarioState {
 
 export const MAX_WAYPOINTS = 25;
 
-const sameStops = (a: Waypoint[], b: Waypoint[]) => a.length === b.length && a.every((point, index) => point.lat === b[index].lat && point.lng === b[index].lng);
+/**
+ * Most stops the engine accepts for a profile. The dataset sets `service_limits.auto.max_locations`
+ * to 20 and allows more for the others, where the list's own limit applies.
+ */
+export const stopLimit = (profile: Profile): number => (profile === 'auto' ? 20 : MAX_WAYPOINTS);
+
+/** Why no more stops can be added, for every place that adds one. */
+export const stopLimitText = (profile: Profile): string => `${PROFILE_LABELS[profile]} dibatasi ${stopLimit(profile)} titik. Hapus satu titik dulu.`;
+
+/** The stop an isochrone starts from, whatever was removed from the list since it was chosen. */
+export const centerIndex = (state: Pick<ScenarioState, 'center' | 'waypoints'>): number => Math.max(0, Math.min(state.center, state.waypoints.length - 1));
+
+/** Same places in the same order, and the same ones only passed; names and stop minutes do not count. */
+const sameStops = (a: Waypoint[], b: Waypoint[]) => a.length === b.length
+  && a.every((point, index) => point.lat === b[index].lat && point.lng === b[index].lng && isVia(a, index) === isVia(b, index));
 
 /**
  * The shared options each control of `profile` can display: preferences 0 or 1, a checked box as
@@ -186,6 +244,23 @@ export function isResultStale(state: Pick<ScenarioState, 'result' | 'resultFor' 
     || !sameOptions(inputs.options, state.options);
 }
 
+/** Whether what is on screen for the current mode no longer answers the controls. */
+export function isOutdated(state: ScenarioState): boolean {
+  if (state.mode === 'route') return isResultStale(state);
+  const shown = state[state.mode];
+  if (!shown) return false;
+  const places = (points: Waypoint[]) => points.map(point => `${point.lat},${point.lng}`).join(';');
+  const now = state.mode === 'matrix' ? state.waypoints : state.waypoints.slice(centerIndex(state), centerIndex(state) + 1);
+  return places(shown.waypoints) !== places(now)
+    || shown.profile !== state.profile
+    || !sameOptions(shown.options, state.options)
+    || (state.mode === 'isochrone' && shown.contours.join() !== state.contours.join());
+}
+
+/** The engine's answer on screen for the current mode. */
+export const shownResult = (state: Pick<ScenarioState, 'mode' | 'result' | 'matrix' | 'isochrone'>): RouteResult | null =>
+  (state.mode === 'route' ? state.result : state[state.mode]?.result ?? null);
+
 /** Everything a result carries, cleared together so nothing of an old route outlives it. */
 const NO_RESULT = { result: null, resultFor: null, resultClock: null, gage: null, crossings: null } as const;
 
@@ -207,7 +282,7 @@ export function withPresetHour(departure: string, hour: number): string {
   return `${day}T${String(hour).padStart(2, '0')}:00`;
 }
 
-/** Turn any thrown value into the verbatim failure the status bar shows. */
+/** Turn any thrown value into the verbatim failure the results panel shows. */
 export function toRouteFailure(error: unknown): RouteFailure {
   const candidate = error as { code?: unknown; message?: unknown; nativeCode?: unknown; retryable?: unknown } | null;
   const code = typeof candidate?.code === 'string' ? candidate.code : 'RUNTIME';
@@ -270,7 +345,7 @@ let runGeneration = 0;
 /** Re-route after an edit to the stops, when the user asked for that and a route is on screen. */
 function autoRouteAfterEdit(): void {
   const state = useScenario.getState();
-  if (!useView.getState().autoRoute || state.waypoints.length < 2) return;
+  if (state.mode !== 'route' || !useView.getState().autoRoute || state.waypoints.length < 2) return;
   if (!state.result && state.status !== 'routing') return;
   state.requestRun();
 }
@@ -294,7 +369,89 @@ function routeClient(): RouteClient | undefined {
 
 const log = (...args: Parameters<ReturnType<typeof useProcessLog.getState>['push']>) => useProcessLog.getState().push(...args);
 
+const integer = (value: number) => Math.round(value).toLocaleString('id-ID');
+
+/**
+ * One operation of the engine, from the first progress event to its outcome in the store.
+ *
+ * Every mode goes through here, because they share one worker: only one of them runs at a time, a
+ * cancel or a cleared list supersedes it, and its failure is reported the same way.
+ *
+ * @param opening - First line of the log for this operation.
+ * @param call - Starts the operation on the session.
+ * @param apply - Puts the answer in the store; not called when the operation was superseded.
+ */
+async function calculate(task: Task, opening: string, request: unknown, call: (active: RouteClient) => Promise<RouteResult>, apply: (result: RouteResult) => void): Promise<void> {
+  const { getState: get, setState: set } = useScenario;
+  const active = routeClient();
+  if (!active) {
+    set({ status: 'error', error: { code: 'CONFIG', message: 'VITE_MANIFEST_URL belum diatur pada build ini, jadi mesin rute tidak dapat dimuat.' } });
+    return;
+  }
+  const generation = ++runGeneration;
+  lastRequest = request;
+  set({ status: 'routing', task, error: null, progress: null, rerunQueued: false, ...(task === 'optimize' ? {} : { requests: { ...get().requests, [task]: request } }) });
+  const processLog = useProcessLog.getState();
+  processLog.beginRun();
+  log('info', opening);
+  try {
+    const result = await call(active);
+    if (generation !== runGeneration) {
+      log('info', 'Hasilnya dibuang karena titiknya berubah atau perhitungan baru dimulai sebelum yang ini selesai.');
+      return;
+    }
+    const { loader, native } = result.diagnostics;
+    apply(result);
+    log('info', `Loader: ${loader.tileDownloads} tile diunduh · ${loader.requests} fetch · ${formatBytes(loader.bytes)} · tunggu ${integer(loader.sequentialWaitMs)} ms · dedup ${loader.deduplicated} · retry ${loader.retries}`);
+    log('info', `Cache tile: ${result.diagnostics.decodedCacheHits} hit · ${formatBytes(native.decodedCacheBytes)} tersimpan · heap WASM tertinggi ${formatBytes(native.wasmHeapCapacityHighWaterBytes)}`);
+    processLog.setSession({ ready: true, decodedCacheBytes: native.decodedCacheBytes, heapHighWaterBytes: native.wasmHeapCapacityHighWaterBytes });
+    set({ status: 'done', error: null, progress: null });
+    if (!startupLogged) {
+      startupLogged = true;
+      const startup = await active.startup();
+      if (startup) {
+        log('info', `Penyiapan mesin: modul WASM ${integer(startup.moduleStartupMs)} ms · graf ${integer(startup.graphStartupMs)} ms · worker siap ${integer(startup.workerReadyMs)} ms · rilis ${startup.release}`);
+      }
+    }
+  } catch (error) {
+    // A superseded operation says nothing about the worker a newer one may already be using, and the
+    // user has nothing left to read about it on screen.
+    if (generation !== runGeneration) return;
+    const failure = toRouteFailure(error);
+    const cancelled = failure.code === 'CANCELLED';
+    // Cancelling terminates the worker, and a runtime failure resets it: either way its cache is gone.
+    if (['RUNTIME', 'RESOURCE_LIMIT', 'WORKER_FAILED', 'TIMEOUT', 'CANCELLED'].includes(failure.code)) {
+      processLog.setSession({ ready: false, decodedCacheBytes: 0, heapHighWaterBytes: 0 });
+    }
+    log(cancelled ? 'warn' : 'error', `${failure.code}${failure.nativeCode === undefined ? '' : ` (native ${failure.nativeCode})`}: ${failure.message}`);
+    set({ status: cancelled ? 'cancelled' : 'error', error: failure, progress: null, ...(task === 'route' ? { crossings: null } : {}) });
+  } finally {
+    if (generation === runGeneration) processLog.endRun();
+  }
+  if (generation !== runGeneration) return;
+  if (get().rerunQueued && get().status !== 'cancelled') {
+    set({ rerunQueued: false });
+    void get().run();
+  }
+}
+
+/** Refuse a calculation before it reaches the engine. */
+const refuse = (message: string) => useScenario.setState({ status: 'error', task: useScenario.getState().mode, error: { code: 'INVALID_REQUEST', message } });
+
+/** `opsi use_tolls=0`, or that none was set. */
+const describeOptions = (options: Record<string, OptionValue>) =>
+  (Object.keys(options).length > 0 ? `opsi ${Object.entries(options).map(([key, value]) => `${key}=${String(value)}`).join(', ')}` : 'opsi bawaan');
+
+const timing = (result: RouteResult) => `native ${integer(result.diagnostics.routeMs)} ms (host ${integer(result.diagnostics.hostRouteMs)} ms)`;
+
 export const useScenario = create<ScenarioState>((set, get) => ({
+  mode: 'route',
+  task: 'route',
+  matrix: null,
+  isochrone: null,
+  contours: [CONTOUR_MINUTES[0], CONTOUR_MINUTES[1], CONTOUR_MINUTES[2]],
+  center: 0,
+  requests: {},
   waypoints: [],
   profile: 'auto',
   timeMode: 'now',
@@ -312,10 +469,47 @@ export const useScenario = create<ScenarioState>((set, get) => ({
   rerunQueued: false,
 
   addWaypoint(point) {
-    const { waypoints } = get();
-    if (waypoints.length >= MAX_WAYPOINTS) return false;
+    const { waypoints, profile } = get();
+    if (waypoints.length >= stopLimit(profile)) return false;
     set({ waypoints: [...waypoints, point] });
     return true;
+  },
+  editWaypoint(index, patch) {
+    const before = get().waypoints;
+    if (!before[index]) return;
+    const waypoints = before.map((point, position) => (position === index ? { ...point, ...patch } : point));
+    set({ waypoints });
+    if (!sameStops(before, waypoints)) autoRouteAfterEdit();
+  },
+  shiftWaypoint(index, by) {
+    const waypoints = [...get().waypoints];
+    const target = index + by;
+    if (!waypoints[index] || !waypoints[target]) return;
+    [waypoints[index], waypoints[target]] = [waypoints[target], waypoints[index]];
+    const center = centerIndex(get());
+    set({ waypoints, center: center === index ? target : center === target ? index : center });
+    autoRouteAfterEdit();
+  },
+  importWaypoints(points, replace) {
+    if (replace) get().clearWaypoints();
+    const all = [...get().waypoints, ...points];
+    const waypoints = all.slice(0, stopLimit(get().profile));
+    set({ waypoints });
+    if (!replace) autoRouteAfterEdit();
+    return all.length - waypoints.length;
+  },
+  setMode(mode) {
+    // The panel disables the choice while the engine is busy: an answer must land in its own mode.
+    if (get().status === 'routing' || get().mode === mode) return;
+    set({ mode, status: 'idle', error: null });
+  },
+  setCenter(center) {
+    set({ center });
+  },
+  toggleContour(minutes) {
+    const { contours } = get();
+    const next = contours.includes(minutes) ? contours.filter(value => value !== minutes) : [...contours, minutes].sort((a, b) => a - b);
+    if (next.length > 0) set({ contours: next });
   },
   moveWaypoint(index, point) {
     const { waypoints } = get();
@@ -325,25 +519,30 @@ export const useScenario = create<ScenarioState>((set, get) => ({
   },
   removeWaypoint(index) {
     const waypoints = get().waypoints.filter((_, position) => position !== index);
+    const before = centerIndex(get());
+    const center = index < before ? before - 1 : before;
     if (waypoints.length >= 2) {
-      set({ waypoints });
+      set({ waypoints, center });
       autoRouteAfterEdit();
       return;
     }
     // One stop cannot have a route: the old one goes, and so does any run still calculating it.
+    const { isochrone } = get();
     get().clearWaypoints();
-    set({ waypoints });
+    // An area needs only its centre, so it stays while that stop does.
+    set({ waypoints, center: 0, isochrone: waypoints.length > 0 ? isochrone : null });
   },
   reverseWaypoints() {
-    set({ waypoints: [...get().waypoints].reverse() });
+    const { waypoints } = get();
+    set({ waypoints: [...waypoints].reverse(), center: Math.max(0, waypoints.length - 1 - centerIndex(get())) });
     autoRouteAfterEdit();
   },
   clearWaypoints() {
     const routing = get().status === 'routing';
     runGeneration++;
-    set({ waypoints: [], ...NO_RESULT, status: 'idle', error: null, progress: null, rerunQueued: false });
+    set({ waypoints: [], center: 0, ...NO_RESULT, matrix: null, isochrone: null, requests: {}, status: 'idle', error: null, progress: null, rerunQueued: false });
     if (routing) {
-      useProcessLog.getState().push('warn', 'Titik dihapus saat rute berjalan: rute dibatalkan.');
+      useProcessLog.getState().push('warn', 'Titik dihapus saat mesin sedang menghitung, jadi perhitungannya dibatalkan.');
       useProcessLog.getState().endRun();
       client?.cancel();
     }
@@ -387,21 +586,40 @@ export const useScenario = create<ScenarioState>((set, get) => ({
   requestRun() {
     if (get().waypoints.length < 2) return;
     if (get().status === 'routing') {
-      if (!get().rerunQueued) log('info', 'Titik berubah saat rute berjalan: rute dihitung ulang begitu yang ini selesai.');
+      if (!get().rerunQueued) log('info', 'Titik berubah saat rute sedang dihitung. Rute akan dihitung ulang setelah yang ini selesai.');
       set({ rerunQueued: true });
       return;
     }
     void get().run();
   },
   async run() {
-    const { waypoints, profile, timeMode, departure, options } = get();
-    if (waypoints.length < 2) {
-      set({ status: 'error', error: { code: 'INVALID_REQUEST', message: 'Tambahkan minimal dua titik sebelum menghitung rute.' } });
+    const { mode, waypoints, profile, timeMode, departure, options, contours } = get();
+    if (waypoints.length < MIN_POINTS[mode]) {
+      refuse(mode === 'isochrone' ? 'Tambahkan satu titik sebagai pusat jangkauan.' : `Tambahkan minimal dua titik sebelum menghitung ${mode === 'route' ? 'rute' : 'matriks'}.`);
       return;
     }
-    const active = routeClient();
-    if (!active) {
-      set({ status: 'error', error: { code: 'CONFIG', message: 'VITE_MANIFEST_URL belum diatur pada build ini, jadi mesin rute tidak dapat dimuat.' } });
+    // Reachable by choosing Mobil after listing more stops than it accepts, or through a link.
+    if (mode !== 'isochrone' && waypoints.length > stopLimit(profile)) {
+      refuse(`${PROFILE_LABELS[profile]} dibatasi ${stopLimit(profile)} titik, sedangkan daftarnya berisi ${waypoints.length}. Hapus ${waypoints.length - stopLimit(profile)} titik, atau pilih kendaraan lain.`);
+      return;
+    }
+    if (mode === 'matrix') {
+      const request = buildMatrixRequest(waypoints, profile, options);
+      await calculate(mode, `Permintaan matriks: ${waypoints.length} × ${waypoints.length} titik · costing ${profile} · ${describeOptions(options)}`, request, active => active.matrix(request), result => {
+        const cells = matrixCells(result.native).flat();
+        const missing = cells.filter(cell => cell === null).length;
+        log('ok', `Matriks selesai: ${cells.length} pasangan${missing > 0 ? `, ${missing} di antaranya tanpa jalan` : ''} · ${timing(result)}`);
+        set({ matrix: { result, waypoints, profile, options, contours } });
+      });
+      return;
+    }
+    if (mode === 'isochrone') {
+      const center = waypoints[centerIndex(get())];
+      const request = buildIsochroneRequest(center, contours, profile, options);
+      await calculate(mode, `Permintaan jangkauan: ${contours.join(', ')} menit · costing ${profile} · ${describeOptions(options)}`, request, active => active.isochrone(request), result => {
+        log('ok', `Jangkauan selesai: ${isochroneBands(result.native).length} area · ${timing(result)}`);
+        set({ isochrone: { result, waypoints: [center], profile, options, contours } });
+      });
       return;
     }
     // The constraint is planned from the scenario, not from the wall clock, and its rings go into
@@ -412,77 +630,57 @@ export const useScenario = create<ScenarioState>((set, get) => ({
     // an instant the user never asked for (M-6): the panel's verdict and this refusal come from the
     // same plan, so the two cannot disagree about why nothing was sent.
     if (!gage.evaluation) {
-      set({ status: 'error', error: { code: 'INVALID_REQUEST', message: gage.refusal ?? 'Waktu tidak terbaca.' } });
+      refuse(gage.refusal ?? 'Waktu tidak terbaca.');
       return;
     }
     const clock: RunClock = { timeMode, departure, startedAt: new Date() };
     const inputs: ResultInputs = { waypoints, profile, timeMode, departure, options, plateParity: get().plateParity };
-    const generation = ++runGeneration;
-    set({ status: 'routing', error: null, progress: null, rerunQueued: false });
     const request = buildRouteRequest({
       waypoints, profile, timeMode, departure, options,
       ...(gage.excludePolygons.length > 0 ? { excludePolygons: gage.excludePolygons } : {}),
     });
-    lastRequest = request;
-    const processLog = useProcessLog.getState();
-    processLog.beginRun();
-    log('info', [
+    const opening = [
       `Permintaan rute: ${waypoints.length} titik · costing ${profile}`,
       timeMode === 'now' ? 'tanpa date_time (sekarang)' : `date_time ${timeMode === 'depart' ? 'depart_at' : 'arrive_by'} ${departure}`,
-      Object.keys(options).length > 0 ? `opsi ${Object.entries(options).map(([key, value]) => `${key}=${String(value)}`).join(', ')}` : 'opsi bawaan',
+      describeOptions(options),
       gage.excludePolygons.length > 0 ? `exclude_polygons ${gage.excludePolygons.length} ring` : 'tanpa exclude_polygons',
-    ].join(' · '));
-    try {
-      const result = await active.route(request);
-      if (generation !== runGeneration) {
-        log('info', 'Hasil rute dibuang: titik berubah atau rute baru dimulai sebelum rute ini selesai.');
+    ].join(' · ');
+    await calculate(mode, opening, request, active => active.route(request), result => {
+      const crossings = findCorridorCrossings(routeCoordinates(result), CORRIDORS);
+      const { summary, legs } = result.native.trip;
+      log('ok', `Rute selesai: ${formatKilometers(summary.length)} · ${formatDuration(summary.time)} · ${legs.length} segmen · ${timing(result)}`);
+      if (crossings.count > 0) log('warn', `Rute masih melintasi ${crossings.count} ruas ganjil-genap: ${crossings.corridors.map(corridor => corridor.name).join(', ')}.`);
+      set({ result, gage, crossings, resultClock: clock, resultFor: inputs });
+    });
+  },
+  async optimizeOrder() {
+    const { waypoints, profile, options, status } = get();
+    if (status === 'routing' || waypoints.length < 4 || waypoints.length > stopLimit(profile)) return null;
+    // Without a time and without ganjil-genap: this answer only decides the order, and the route
+    // calculated right after it carries both.
+    const request = buildRouteRequest({ waypoints: waypoints.map(({ lat, lng }) => ({ lat, lng })), profile, timeMode: 'now', departure: '', options });
+    let outcome: 'changed' | 'same' | null = null;
+    await calculate('optimize', `Permintaan urutan titik: ${waypoints.length} titik · costing ${profile} · ${describeOptions(options)}`, request, active => active.optimizedRoute(request), result => {
+      const order = optimizedOrder(result.native, waypoints.length);
+      if (!order) throw new Error('optimized_route tidak mengembalikan urutan titik yang lengkap.');
+      if (get().waypoints !== waypoints) {
+        log('info', 'Urutannya dibuang karena titiknya berubah saat urutan dihitung.');
         return;
       }
-      const crossings = findCorridorCrossings(routeCoordinates(result), CORRIDORS);
-      const { summary } = result.native.trip;
-      const { loader, native } = result.diagnostics;
-      log('ok', `Rute selesai: ${formatKilometers(summary.length)} · ${formatDuration(summary.time)} · ${result.native.trip.legs.length} leg · native ${Math.round(result.diagnostics.routeMs).toLocaleString('id-ID')} ms (host ${Math.round(result.diagnostics.hostRouteMs).toLocaleString('id-ID')} ms)`);
-      log('info', `Loader: ${loader.tileDownloads} tile diunduh · ${loader.requests} fetch · ${formatBytes(loader.bytes)} · tunggu ${Math.round(loader.sequentialWaitMs).toLocaleString('id-ID')} ms · dedup ${loader.deduplicated} · retry ${loader.retries}`);
-      log('info', `Cache tile ter-decode: ${result.diagnostics.decodedCacheHits} hit · ${formatBytes(native.decodedCacheBytes)} tertahan · heap WASM puncak ${formatBytes(native.wasmHeapCapacityHighWaterBytes)}`);
-      if (crossings.count > 0) log('warn', `Ganjil-genap: geometri masih melintasi ${crossings.count} koridor: ${crossings.corridors.map(corridor => corridor.name).join(', ')}.`);
-      useProcessLog.getState().setSession({ ready: true, decodedCacheBytes: native.decodedCacheBytes, heapHighWaterBytes: native.wasmHeapCapacityHighWaterBytes });
-      set({ result, gage, status: 'done', error: null, progress: null, crossings, resultClock: clock, resultFor: inputs });
-      if (!startupLogged) {
-        startupLogged = true;
-        const startup = await active.startup();
-        if (startup) {
-          log('info', `Startup sesi: modul WASM ${Math.round(startup.moduleStartupMs).toLocaleString('id-ID')} ms · graf ${Math.round(startup.graphStartupMs).toLocaleString('id-ID')} ms · worker siap ${Math.round(startup.workerReadyMs).toLocaleString('id-ID')} ms · rilis ${startup.release}`);
-        }
-      }
-    } catch (error) {
-      const failure = toRouteFailure(error);
-      const cancelled = failure.code === 'CANCELLED';
-      // Cancelling terminates the worker, and a runtime failure resets it: either way its cache is gone.
-      // A superseded run says nothing about the worker a newer run may already be using.
-      if (generation === runGeneration && ['RUNTIME', 'RESOURCE_LIMIT', 'WORKER_FAILED', 'TIMEOUT', 'CANCELLED'].includes(failure.code)) {
-        useProcessLog.getState().setSession({ ready: false, decodedCacheBytes: 0, heapHighWaterBytes: 0 });
-      }
-      // A cancel already logged itself; a superseded run's rejection is only noise.
-      if (generation === runGeneration) log(cancelled ? 'warn' : 'error', `${failure.code}${failure.nativeCode === undefined ? '' : ` (native ${failure.nativeCode})`}: ${failure.message}`);
-      // A run the user superseded (by clearing the stops) has nothing left to report on screen.
-      if (generation === runGeneration) set({ status: cancelled ? 'cancelled' : 'error', error: failure, progress: null, crossings: null });
-    } finally {
-      if (generation === runGeneration) processLog.endRun();
-    }
-    if (generation !== runGeneration) return;
-    if (get().rerunQueued && get().status !== 'cancelled') {
-      set({ rerunQueued: false });
-      void get().run();
-    }
+      outcome = order.every((index, position) => index === position) ? 'same' : 'changed';
+      log('ok', `Urutan titik selesai: ${order.map(index => index + 1).join(' → ')} · ${timing(result)}`);
+      set({ waypoints: order.map(index => waypoints[index]), rerunQueued: true });
+    });
+    return outcome;
   },
   cancel() {
     if (get().status !== 'routing') return;
     // The cancelled run is superseded here, so its rejection (or a startup error that lands after the
     // click) cannot replace "Dibatalkan" with a failure the user did not wait for.
     runGeneration++;
-    set({ status: 'cancelled', error: { code: 'CANCELLED', message: 'Rute dibatalkan.' }, progress: null, rerunQueued: false });
+    set({ status: 'cancelled', error: { code: 'CANCELLED', message: 'Perhitungan dibatalkan.' }, progress: null, rerunQueued: false });
     const processLog = useProcessLog.getState();
-    processLog.push('warn', 'Dibatalkan oleh pengguna: worker dihentikan, cache tile dibuang.');
+    processLog.push('warn', 'Perhitungan dibatalkan. Worker dihentikan dan cache tile dihapus.');
     processLog.endRun();
     processLog.setSession({ ready: false, decodedCacheBytes: 0, heapHighWaterBytes: 0 });
     client?.cancel();

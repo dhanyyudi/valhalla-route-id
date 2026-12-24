@@ -6,8 +6,8 @@ import type { TimeMode } from './request-builder';
  *
  * Every number comes from the response: a leg's distance and time are the native `legs[].summary`
  * values (summed from its maneuvers when a leg carries no summary), and a waypoint's clock time is
- * the run's start time plus the travel time of every leg before it. Nothing here models a dwell
- * time, so the arrival at a stop and the departure from it are the same minute.
+ * the run's start time plus the travel time of every leg before it and the minutes the user gave to
+ * every stop before it. Those minutes are added here and never sent to native.
  *
  * Clock arithmetic is done on the naive wall-clock value the time control holds (`YYYY-MM-DDTHH:MM`,
  * "waktu lokal dataset"), never through the host's timezone: the value is read and written as if it
@@ -38,6 +38,10 @@ export interface WaypointTime {
   local: string;
   /** `HH:MM`, for badges. */
   clock: string;
+  /** Seconds after the first waypoint at which the next leg starts: the arrival plus the stop. */
+  leaveOffsetSeconds: number;
+  /** `HH:MM` at which the next leg starts. */
+  leaveClock: string;
 }
 
 /** Everything a run started with that the clock times depend on, captured when it started. */
@@ -91,23 +95,28 @@ export function wibLocal(at: Date): string {
  * Clock time at every waypoint of a route.
  * @param legs - Leg figures from {@link legFigures}.
  * @param clock - What the run started with.
+ * @param stopMinutes - Minutes spent at each waypoint, by the same index as the result.
  * @returns One entry per waypoint (legs + 1), or an empty list when the start cannot be read.
  * @remarks `depart` starts the clock at the control's value, `arrive` ends it there (so the first
  *   waypoint is the arrival minus the whole trip), and `now` starts it at the host's wall clock
  *   (WIB) when the run began.
  */
-export function waypointTimes(legs: LegFigures[], clock: RunClock): WaypointTime[] {
-  const total = legs.reduce((sum, leg) => sum + leg.timeSeconds, 0);
+export function waypointTimes(legs: LegFigures[], clock: RunClock, stopMinutes: ReadonlyArray<number> = []): WaypointTime[] {
+  // Minutes at the first and last waypoint would move nothing between them, so they do not count.
+  const stopSeconds = (index: number) => (index > 0 && index < legs.length ? (stopMinutes[index] ?? 0) * 60 : 0);
+  const total = legs.reduce((sum, leg) => sum + leg.timeSeconds + stopSeconds(leg.index), 0);
   const anchor = clock.timeMode === 'now' ? naiveMillis(wibLocal(clock.startedAt)) : naiveMillis(clock.departure);
   if (anchor === null) return [];
   // Seconds inside the host minute are kept for `now`, so a run at 07:00:50 does not read 07:00.
   const seconds = clock.timeMode === 'now' ? clock.startedAt.getSeconds() : 0;
   const start = anchor + seconds * 1000 - (clock.timeMode === 'arrive' ? total * 1000 : 0);
   const offsets = [0];
-  for (const leg of legs) offsets.push(offsets[offsets.length - 1] + leg.timeSeconds);
+  for (const [index, leg] of legs.entries()) offsets.push(offsets[index] + stopSeconds(index) + leg.timeSeconds);
+  // Rounded to the nearest minute, the precision the control itself has.
+  const localAt = (offsetSeconds: number) => naiveLocal(Math.round((start + offsetSeconds * 1000) / 60000) * 60000);
   return offsets.map((offsetSeconds, index) => {
-    // Rounded to the nearest minute, the precision the control itself has.
-    const local = naiveLocal(Math.round((start + offsetSeconds * 1000) / 60000) * 60000);
-    return { index, offsetSeconds, local, clock: local.slice(11, 16) };
+    const local = localAt(offsetSeconds);
+    const leaveOffsetSeconds = offsetSeconds + stopSeconds(index);
+    return { index, offsetSeconds, local, clock: local.slice(11, 16), leaveOffsetSeconds, leaveClock: localAt(leaveOffsetSeconds).slice(11, 16) };
   });
 }

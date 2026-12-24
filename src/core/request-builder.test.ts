@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildRouteRequest, type Scenario } from './request-builder';
+import { buildRouteRequest, segmentStops, type Scenario } from './request-builder';
 
 const base: Scenario = {
   waypoints: [{ lng: 106.8272, lat: -6.1754 }, { lng: 107.6191, lat: -6.9175 }],
@@ -23,6 +23,13 @@ describe('buildRouteRequest', () => {
     const request = buildRouteRequest({ ...base, timeMode: 'arrive', options: { use_tolls: 0 } });
     expect(request.date_time).toEqual({ type: 2, value: '2026-09-28T07:00' });
     expect(request.costing_options).toEqual({ motorcycle: { use_tolls: 0 } });
+  });
+
+  it('marks a passed point as via, never A or B, and sends no name or minutes', () => {
+    const waypoints = [{ lat: 1, lng: 2, via: true }, { lat: 3, lng: 4, via: true, label: 'x' }, { lat: 5, lng: 6, stopMinutes: 5 }, { lat: 7, lng: 8, via: true }];
+    expect(buildRouteRequest({ waypoints, profile: 'auto', timeMode: 'now', departure: '', options: {} }).locations)
+      .toEqual([{ lat: 1, lon: 2 }, { lat: 3, lon: 4, type: 'via' }, { lat: 5, lon: 6 }, { lat: 7, lon: 8 }]);
+    expect(segmentStops(waypoints)).toEqual([0, 2, 3]);
   });
 
   it('omits date_time in now mode', () => {

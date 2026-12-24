@@ -24,7 +24,7 @@ function toPoint(first: number, second: number): PointParse {
   // Latitude first is the Google Maps order; a first value beyond ±90 can only be a longitude.
   const [lat, lng] = Math.abs(first) > 90 ? [second, first] : [first, second];
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) {
-    return { ok: false, message: `Koordinat di luar rentang yang sah: ${first}, ${second}.` };
+    return { ok: false, message: `Koordinat ${first}, ${second} tidak ada di peta. Lintang paling jauh 90 derajat dan bujur 180 derajat.` };
   }
   return { ok: true, point: { lat, lng } };
 }
@@ -37,7 +37,7 @@ function fromUrl(input: string): PointParse | undefined {
     return undefined;
   }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return { ok: false, message: 'Tautan harus diawali http:// atau https://.' };
-  if (!isGoogleMapsHost(url.hostname)) return { ok: false, message: `Tautan ${url.hostname} tidak dikenali; tempel koordinat atau tautan Google Maps.` };
+  if (!isGoogleMapsHost(url.hostname)) return { ok: false, message: `Tautan ${url.hostname} tidak dikenali. Tempel koordinat atau tautan Google Maps.` };
   const haystack = `${url.pathname}${url.search}${url.hash}`;
   for (const pattern of [MARKER_PAIR, VIEWPORT_PAIR, QUERY_PAIR, PATH_PAIR]) {
     const match = pattern.exec(haystack);
@@ -45,7 +45,7 @@ function fromUrl(input: string): PointParse | undefined {
   }
   // A shortened link has to be opened before it carries any coordinates; saying so beats
   // reporting a generic parse failure.
-  return { ok: false, message: 'Tautan Google Maps pendek tidak memuat koordinat. Buka tautannya lebih dulu, lalu tempel koordinat atau tautan panjangnya.' };
+  return { ok: false, message: 'Tautan pendek Google Maps tidak memuat koordinat. Buka dulu tautannya, lalu tempel tautan panjang atau koordinatnya.' };
 }
 
 /**

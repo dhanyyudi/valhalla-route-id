@@ -1,9 +1,9 @@
 import { Marker, type Map as MapLibreMap } from 'maplibre-gl';
 import type { RouteResult } from 'valhalla-browser';
 import type { LegFigures, WaypointTime } from '../core/leg-timeline';
-import type { Waypoint } from '../core/request-builder';
+import { isVia, type Waypoint } from '../core/request-builder';
 import type { LegLabelMode } from '../state/view';
-import { formatKilometers, formatShortDuration, formatSpeed } from '../ui/format';
+import { formatKilometers, formatShortDuration, formatShortKilometers, formatSpeed, stopLabel } from '../ui/format';
 
 const SOURCE = 'route';
 const CASING = 'route-casing';
@@ -16,11 +16,10 @@ const HEAD_HALO = 'route-head-halo';
 const HEAD_DOT = 'route-head-dot';
 
 /**
- * One colour per leg, chosen to read on the dark basemap and to stay clear of the ganjil-genap
- * colours (terracotta for corridors being avoided, yellow for corridors that are not): the first
- * six legs never reuse either, and a longer trip cycles.
+ * One colour per leg: the design's coral first, then colours that read on the light basemap and stay
+ * clear of the ganjil-genap red and yellow. A longer trip cycles.
  */
-export const LEG_COLORS = ['#4fc3f7', '#7bd88f', '#ff6ec7', '#b39ddb', '#26d7c4', '#ff9f43', '#e6ee9c', '#90caf9'] as const;
+export const LEG_COLORS = ['#E8825F', '#3E6FB0', '#3F9A63', '#8A63C0', '#1F9AA6', '#D868A6', '#7A8B2F', '#7A6A5E'] as const;
 
 /** Colour of leg `index`, cycling through {@link LEG_COLORS}. */
 export function legColor(index: number): string {
@@ -31,6 +30,8 @@ export function legColor(index: number): string {
 const markers = new WeakMap<MapLibreMap, Marker[]>();
 /** Live leg-label markers per map. */
 const legLabels = new WeakMap<MapLibreMap, Marker[]>();
+/** Maps that already move their leg labels after a zoom. */
+const labelPlacement = new WeakSet<MapLibreMap>();
 /** The running animation's frame request per map, so a new route stops the old animation. */
 const animations = new WeakMap<MapLibreMap, number>();
 /** Maps whose route no longer answers the controls; their route is drawn faded. */
@@ -208,7 +209,7 @@ export function drawRoute(map: MapLibreMap, result: RouteResult): number {
   const round = { 'line-cap': 'round', 'line-join': 'round' } as const;
   if (!map.getLayer(CASING)) {
     map.addLayer({ id: CASING, type: 'line', source: SOURCE, layout: round,
-      paint: { 'line-color': '#111111', 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 6, 14, 11], 'line-opacity': 0.85 } });
+      paint: { 'line-color': '#1C1C1E', 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 6, 14, 11], 'line-opacity': 1 } });
   }
   if (!map.getLayer(LINE)) {
     map.addLayer({ id: LINE, type: 'line', source: SOURCE, layout: round,
@@ -228,7 +229,7 @@ export function drawRoute(map: MapLibreMap, result: RouteResult): number {
   }
   if (!map.getLayer(HEAD_DOT)) {
     map.addLayer({ id: HEAD_DOT, type: 'circle', source: HEAD_SOURCE,
-      paint: { 'circle-radius': 6, 'circle-color': '#f5efe6', 'circle-stroke-color': ['get', 'color'], 'circle-stroke-width': 4 } });
+      paint: { 'circle-radius': 6, 'circle-color': '#FFFFFF', 'circle-stroke-color': '#1C1C1E', 'circle-stroke-width': 3 } });
   }
   setRouteOpacity(map, 1);
   return track.legs.reduce((sum, leg) => sum + leg.coordinates.length, 0);
@@ -247,7 +248,8 @@ export function setRouteStale(map: MapLibreMap, stale: boolean): void {
 function setRouteOpacity(map: MapLibreMap, requested: number): void {
   const opacity = staleRoutes.has(map) ? Math.min(requested, 0.35) : requested;
   if (map.getLayer(LINE)) map.setPaintProperty(LINE, 'line-opacity', opacity);
-  if (map.getLayer(CASING)) map.setPaintProperty(CASING, 'line-opacity', 0.85 * Math.max(opacity, 0.4));
+  // The casing fades with the line: at full strength it would show through as a black stripe.
+  if (map.getLayer(CASING)) map.setPaintProperty(CASING, 'line-opacity', opacity);
 }
 
 export interface AnimationFrame {
@@ -325,19 +327,43 @@ export function clearRoutes(map: MapLibreMap): void {
   clearLegLabels(map);
 }
 
-/** Label text for one leg in the chosen mode. */
+/** One leg's label as a single line, which is also what a screen reader gets. */
 export function legLabelText(leg: LegFigures, arrival: WaypointTime | undefined, mode: LegLabelMode): string {
+  const name = `Segmen ${leg.index + 1}`;
   const eta = arrival ? `tiba ${arrival.clock}` : '';
-  if (mode === 'speed') return `L${leg.index + 1} · ${formatSpeed(leg.speedKmh)}`;
-  if (mode === 'eta') return [`L${leg.index + 1}`, formatShortDuration(leg.timeSeconds), eta].filter(Boolean).join(' · ');
-  return [`L${leg.index + 1}`, formatKilometers(leg.lengthKm), formatShortDuration(leg.timeSeconds), formatSpeed(leg.speedKmh), eta].filter(Boolean).join(' · ');
+  if (mode === 'speed') return `${name} · ${formatSpeed(leg.speedKmh)}`;
+  if (mode === 'eta') return [name, formatShortDuration(leg.timeSeconds), eta].filter(Boolean).join(' · ');
+  return [name, formatKilometers(leg.lengthKm), formatShortDuration(leg.timeSeconds), formatSpeed(leg.speedKmh), eta].filter(Boolean).join(' · ');
+}
+
+/** The label's three rows: which leg, the figure the mode asks for, and the clocks at both ends. */
+function legCard(leg: LegFigures, times: WaypointTime[], mode: LegLabelMode, labels: string[]): HTMLElement {
+  const element = document.createElement('div');
+  element.className = 'leg-label';
+  element.dataset.leg = String(leg.index + 1);
+  element.style.setProperty('--leg-color', legColor(leg.index));
+  element.setAttribute('role', 'img');
+  element.setAttribute('aria-label', legLabelText(leg, times[leg.index + 1], mode));
+  const row = (tag: 'span' | 'strong', text: string, className = '') => {
+    const child = document.createElement(tag);
+    child.className = className;
+    child.textContent = text;
+    element.appendChild(child);
+  };
+  row('span', `Segmen ${leg.index + 1} · ${labels[leg.index]} → ${labels[leg.index + 1]}`, 'leg-title');
+  if (mode === 'speed') row('strong', formatSpeed(leg.speedKmh));
+  else row('strong', `${formatShortKilometers(leg.lengthKm)} · ${formatShortDuration(leg.timeSeconds)}`);
+  const [from, to] = [times[leg.index], times[leg.index + 1]];
+  if (mode !== 'speed' && from && to) row('span', `${from.leaveClock} → ${to.clock}${mode === 'all' ? ` · ${formatSpeed(leg.speedKmh)}` : ''}`);
+  return element;
 }
 
 /**
- * One label per leg, at the leg's midpoint by distance: speed, ETA or both.
- * @param times - Waypoint clocks; leg `i` arrives at waypoint `i + 1`.
+ * One label per leg, beside the leg's midpoint by distance: speed, ETA or both.
+ * @param times - Clocks where legs start and end; leg `i` runs from entry `i` to entry `i + 1`.
+ * @param labels - Badges of the same points.
  */
-export function drawLegLabels(map: MapLibreMap, result: RouteResult, legs: LegFigures[], times: WaypointTime[], mode: LegLabelMode): void {
+export function drawLegLabels(map: MapLibreMap, result: RouteResult, { legs, times, labels }: { legs: LegFigures[]; times: WaypointTime[]; labels: string[] }, mode: LegLabelMode): void {
   clearLegLabels(map);
   if (mode === 'off') return;
   const track = routeTrack(result);
@@ -345,14 +371,46 @@ export function drawLegLabels(map: MapLibreMap, result: RouteResult, legs: LegFi
     const trackLeg = track.legs[leg.index];
     const at = trackLeg ? pointAlong(trackLeg, 0.5) : null;
     if (!at) return [];
-    const element = document.createElement('div');
-    element.className = 'leg-label';
-    element.dataset.leg = String(leg.index + 1);
-    element.style.setProperty('--leg-color', legColor(leg.index));
-    element.textContent = legLabelText(leg, times[leg.index + 1], mode);
-    return [new Marker({ element, anchor: 'center' }).setLngLat(at).addTo(map)];
+    const element = legCard(leg, times, mode, labels);
+    return [new Marker({ element, anchor: 'top-left' }).setLngLat(at).addTo(map)];
   });
   legLabels.set(map, drawn);
+  placeLegLabels(map);
+  if (!labelPlacement.has(map)) {
+    labelPlacement.add(map);
+    map.on('zoomend', () => placeLegLabels(map));
+  }
+}
+
+interface Box { left: number; top: number; right: number; bottom: number }
+
+const overlap = (a: Box, b: Box) =>
+  Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left)) * Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+
+/**
+ * Put each leg card on the side of its point where it covers the least of the stops, their clocks and
+ * the cards placed before it. Panning moves everything together, so only a zoom changes the answer.
+ */
+function placeLegLabels(map: MapLibreMap): void {
+  const gap = 10;
+  const taken: Box[] = (markers.get(map) ?? []).map(marker => {
+    const { x, y } = map.project(marker.getLngLat());
+    // A 30px badge with its clock underneath, about 110px wide.
+    return { left: x - 58, right: x + 58, top: y - 18, bottom: y + 46 };
+  });
+  for (const label of legLabels.get(map) ?? []) {
+    const { x, y } = map.project(label.getLngLat());
+    const { offsetWidth: width, offsetHeight: height } = label.getElement();
+    const sides: [number, number][] = [
+      [gap, -height - gap], [-width - gap, -height - gap], [gap, gap], [-width - gap, gap],
+      [gap * 2, -height / 2], [-width - gap * 2, -height / 2],
+    ];
+    const boxes = sides.map(([dx, dy]) => ({ left: x + dx, top: y + dy, right: x + dx + width, bottom: y + dy + height }));
+    const costs = boxes.map(box => taken.reduce((sum, other) => sum + overlap(box, other), 0));
+    const best = costs.indexOf(Math.min(...costs));
+    label.setOffset(sides[best]);
+    taken.push(boxes[best]);
+  }
 }
 
 /** Remove every leg label this module added. */
@@ -362,10 +420,8 @@ export function clearLegLabels(map: MapLibreMap): void {
 }
 
 export interface WaypointMarkerOptions {
-  /** Clock time at each stop, when a route exists. */
-  times?: WaypointTime[];
-  /** Colour of the leg leaving each stop, when a route exists. */
-  colored?: boolean;
+  /** Clock time by position in the list, when a route exists; none for a point it only passes. */
+  times?: Array<WaypointTime | undefined>;
   /** Called when a marker is dropped somewhere new. */
   onMove?: (index: number, point: { lng: number; lat: number }) => void;
   /** Called on right-click. */
@@ -373,37 +429,39 @@ export interface WaypointMarkerOptions {
 }
 
 /**
- * Draw one numbered, draggable marker per waypoint, replacing any markers already on the map.
+ * Draw one draggable marker per waypoint, replacing any markers already on the map.
  * @param map - Loaded MapLibre map.
- * @param waypoints - Stops in visit order; the marker number is the index plus one.
- * @param options - Clock times, leg colouring and the drag/remove callbacks.
+ * @param waypoints - Stops in visit order: `A` first, `B` last and `1`, `2`, … between them.
+ * @param options - Clock times and the drag/remove callbacks.
  */
 export function drawWaypoints(map: MapLibreMap, waypoints: Waypoint[], options: WaypointMarkerOptions = {}): void {
   // A redraw while a marker is held would remove it from under the pointer: its `dragend` never
-  // fires and the stop snaps back. That happened whenever a route landed mid-drag (new clocks and
-  // colours). The drop itself changes the stops, which redraws everything a moment later.
+  // fires and the stop snaps back. That happened whenever a route landed mid-drag (new
+  // clocks). The drop itself changes the stops, which redraws everything a moment later.
   if ((markers.get(map) ?? []).some(marker => marker.getElement().classList.contains('is-dragging'))) return;
   clearWaypoints(map);
   const last = waypoints.length - 1;
   const drawn = waypoints.map((point, index) => {
     const element = document.createElement('div');
     element.className = 'wp-marker';
+    const label = stopLabel(index, waypoints.length);
     element.dataset.waypoint = String(index + 1);
-    element.title = `Titik ${index + 1} — seret untuk memindah, klik kanan untuk menghapus`;
+    element.dataset.role = index === 0 ? 'start' : index === last ? 'end' : 'via';
+    if (isVia(waypoints, index)) element.dataset.pass = 'true';
+    element.title = `Titik ${label}${point.label ? `, ${point.label}` : ''}. Seret untuk memindahkan, klik kanan untuk menghapus.`;
     const badge = document.createElement('span');
     badge.className = 'wp-badge';
-    badge.textContent = String(index + 1);
-    if (options.colored && waypoints.length > 1) {
-      badge.style.background = index === last ? '#111111' : legColor(index);
-      badge.style.color = index === last ? '#f5efe6' : '#111111';
-    }
+    badge.textContent = label;
     element.appendChild(badge);
     const time = options.times?.[index];
     if (time) {
       const chip = document.createElement('span');
       chip.className = 'wp-time';
       chip.dataset.testid = `waypoint-time-${index}`;
-      chip.textContent = index === 0 ? `▶ ${time.clock}` : index === last ? `⚑ ${time.clock}` : time.clock;
+      const verb = document.createElement('b');
+      verb.textContent = index === 0 ? 'Berangkat' : 'Tiba';
+      chip.appendChild(verb);
+      chip.appendChild(document.createTextNode(` ${time.clock}`));
       element.appendChild(chip);
     }
     element.addEventListener('contextmenu', event => {
